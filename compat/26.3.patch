@@ -1,0 +1,297 @@
+--- a/baritone/api/utils/BlockOptionalMeta.java
++++ b/baritone/api/utils/BlockOptionalMeta.java
+@@ -302,24 +302,24 @@
+             // Simplified from {@link net.minecraft.server.WorldLoader#load()}
+             CloseableResourceManager closeableResourceManager = new MultiPackResourceManager(
+                 PackType.SERVER_DATA,
+-                List.of(ServerPacksSource.createVanillaPackSource())
++                List.of(ServerPacksSource.createVanillaPackSource().fullResources())
+             );
+             LayeredRegistryAccess<RegistryLayer> baseLayeredRegistry = RegistryLayer.createRegistryAccess();
+             List<Registry.PendingTags<?>> pendingTags = TagLoader.loadTagsForExistingRegistries(
+                 closeableResourceManager, baseLayeredRegistry.getLayer(RegistryLayer.STATIC)
+             );
+             List<HolderLookup.RegistryLookup<?>> worldGenRegistryLookupList = TagLoader.buildUpdatedLookups(
+-                baseLayeredRegistry.getAccessForLoading(RegistryLayer.WORLDGEN),
++                baseLayeredRegistry.getAccessForLoading(RegistryLayer.WORLD),
+                 pendingTags
+             );
+             RegistryAccess.Frozen worldgenRegistries = RegistryDataLoader.load(
+                 closeableResourceManager,
+                 worldGenRegistryLookupList,
+-                RegistryDataLoader.WORLDGEN_REGISTRIES,
++                RegistryDataLoader.WORLD_REGISTRIES,
+                 ForkJoinPool.commonPool()
+             ).join();
+             LayeredRegistryAccess<RegistryLayer> layeredRegistryAccess = baseLayeredRegistry.replaceFrom(
+-                RegistryLayer.WORLDGEN,
++                RegistryLayer.WORLD,
+                 worldgenRegistries
+             );
+             return ReloadableServerRegistries.reload(
+--- a/baritone/command/ExampleBaritoneControl.java
++++ b/baritone/command/ExampleBaritoneControl.java
+@@ -96,7 +96,7 @@
+             return false;
+         } else if (msg.trim().equalsIgnoreCase("orderpizza")) {
+             try {
+-                Util.getPlatform().openUri("https://www.dominos.com/en/pages/order/");
++                java.awt.Desktop.getDesktop().browse(java.net.URI.create("https://www.dominos.com/en/pages/order/"));
+             } catch (Exception ignored) {}
+             return false;
+         }
+--- a/baritone/launch/mixins/MixinClientPlayNetHandler.java
++++ b/baritone/launch/mixins/MixinClientPlayNetHandler.java
+@@ -108,8 +108,8 @@
+                         new ChunkEvent(
+                                 EventState.POST,
+                                 !packetIn.isSkippable() ? ChunkEvent.Type.POPULATE_FULL : ChunkEvent.Type.POPULATE_PARTIAL,
+-                                packetIn.getX(),
+-                                packetIn.getZ()
++                                packetIn.x(),
++                                packetIn.z()
+                         )
+                 );
+             }
+--- a/baritone/launch/mixins/MixinRenderPipelines.java
++++ b/baritone/launch/mixins/MixinRenderPipelines.java
+@@ -18,7 +18,7 @@
+ package baritone.launch.mixins;
+ 
+ import baritone.utils.accessor.IRenderPipelines;
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+ import net.minecraft.client.renderer.RenderPipelines;
+ import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
+--- a/baritone/launch/mixins/MixinWorldRenderer.java
++++ b/baritone/launch/mixins/MixinWorldRenderer.java
+@@ -20,14 +20,14 @@
+ import baritone.api.BaritoneAPI;
+ import baritone.api.IBaritone;
+ import baritone.api.event.events.RenderEvent;
+-import com.mojang.blaze3d.buffers.GpuBufferSlice;
++import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+ import com.mojang.blaze3d.resource.GraphicsResourceAllocator;
+ import com.mojang.blaze3d.vertex.PoseStack;
+ import net.minecraft.client.DeltaTracker;
+ import net.minecraft.client.renderer.LevelRenderer;
+ import net.minecraft.client.renderer.state.level.CameraRenderState;
+ import org.joml.Matrix4f;
+-import org.joml.Matrix4fc;
++import net.minecraft.client.Minecraft;
+ import org.joml.Vector4f;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.injection.At;
+@@ -46,10 +46,11 @@
+             method = "render",
+             at = @At("RETURN")
+     )
+-    private void onStartHand(final GraphicsResourceAllocator graphicsResourceAllocator, final DeltaTracker deltaTracker, final boolean bl, final CameraRenderState cameraRenderState, final Matrix4fc worldMatrix, final GpuBufferSlice gpuBufferSlice, final Vector4f vector4f, final boolean bl2, final CallbackInfo ci) {
++    private void onStartHand(final GraphicsResourceAllocator graphicsResourceAllocator, final boolean bl, final CameraRenderState cameraRenderState, final GpuBufferSlice gpuBufferSlice, final Vector4f vector4f, final boolean bl2, final boolean bl3, final CallbackInfo ci) {
++        DeltaTracker deltaTracker = Minecraft.getInstance().getDeltaTracker();
+         for (IBaritone ibaritone : BaritoneAPI.getProvider().getAllBaritones()) {
+             PoseStack poseStack = new PoseStack();
+-            poseStack.mulPose(worldMatrix);
++            poseStack.mulPose(cameraRenderState.viewRotationMatrix);
+             Matrix4f projection = new Matrix4f(cameraRenderState.projectionMatrix);
+             ibaritone.getGameEventHandler().onRenderPass(new RenderEvent(deltaTracker.getGameTimeDeltaPartialTick(false), poseStack, projection));
+         }
+--- a/baritone/process/BuilderProcess.java
++++ b/baritone/process/BuilderProcess.java
+@@ -519,7 +519,7 @@
+             }
+             // build repeat time
+             layer = 0;
+-            origin = new BlockPos(origin).offset(repeat);
++            origin = new BlockPos(origin.getX(), origin.getY(), origin.getZ()).offset(repeat);
+             if (!Baritone.settings().buildRepeatSneaky.value) {
+                 schematic.reset();
+             }
+--- a/baritone/process/FarmProcess.java
++++ b/baritone/process/FarmProcess.java
+@@ -260,7 +260,7 @@
+             }
+             if (state.getBlock() instanceof BonemealableBlock) {
+                 BonemealableBlock ig = (BonemealableBlock) state.getBlock();
+-                if (ig.isValidBonemealTarget(ctx.world(), pos, state) && ig.isBonemealSuccess(ctx.world(), ctx.world().getRandom(), pos, state)) {
++                if (ig.isValidBonemealTarget(ctx.world(), pos, state, net.minecraft.world.level.block.BonemealSource.INTERACTION) && ig.isBonemealSuccess(ctx.world(), ctx.world().getRandom(), pos, state, net.minecraft.world.level.block.BonemealSource.INTERACTION)) {
+                     bonemealable.add(pos);
+                 }
+             }
+--- a/baritone/utils/accessor/IRenderPipelines.java
++++ b/baritone/utils/accessor/IRenderPipelines.java
+@@ -17,7 +17,7 @@
+ 
+ package baritone.utils.accessor;
+ 
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+ 
+ public interface IRenderPipelines {
+     RenderPipeline.Snippet getLinesSnippet();
+--- a/baritone/utils/BlockBreakHelper.java
++++ b/baritone/utils/BlockBreakHelper.java
+@@ -62,10 +62,10 @@
+             if (ctx.playerController().hasBrokenBlock()) {
+                 ctx.playerController().syncHeldItem();
+                 ctx.playerController().clickBlock(((BlockHitResult) trace).getBlockPos(), ((BlockHitResult) trace).getDirection());
+-                ctx.player().swing(InteractionHand.MAIN_HAND);
++                ctx.player().swing(InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+             } else {
+                 if (ctx.playerController().onPlayerDamageBlock(((BlockHitResult) trace).getBlockPos(), ((BlockHitResult) trace).getDirection())) {
+-                    ctx.player().swing(InteractionHand.MAIN_HAND);
++                    ctx.player().swing(InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+                 }
+                 if (ctx.playerController().hasBrokenBlock()) { // block broken this tick
+                     // break delay timer only applies for multi-tick block breaks like vanilla
+--- a/baritone/utils/BlockPlaceHelper.java
++++ b/baritone/utils/BlockPlaceHelper.java
+@@ -47,7 +47,7 @@
+         rightClickTimer = Baritone.settings().rightClickSpeed.value - BASE_PLACE_DELAY;
+         for (InteractionHand hand : InteractionHand.values()) {
+             if (ctx.playerController().processRightClickBlock(ctx.player(), ctx.world(), hand, (BlockHitResult) mouseOver) == InteractionResult.SUCCESS) {
+-                ctx.player().swing(hand);
++                ctx.player().swing(hand, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+                 return;
+             }
+             if (!ctx.player().getItemInHand(hand).isEmpty() && ctx.playerController().processRightClick(ctx.player(), ctx.world(), hand) == InteractionResult.SUCCESS) {
+--- a/baritone/utils/IRenderer.java
++++ b/baritone/utils/IRenderer.java
+@@ -22,14 +22,14 @@
+ import baritone.utils.accessor.IEntityRenderManager;
+ import baritone.utils.accessor.IRenderPipelines;
+ import baritone.utils.accessor.IRenderType;
+-import com.mojang.blaze3d.PrimitiveTopology;
+-import com.mojang.blaze3d.buffers.GpuBuffer;
+-import com.mojang.blaze3d.pipeline.BlendFunction;
+-import com.mojang.blaze3d.pipeline.ColorTargetState;
+-import com.mojang.blaze3d.pipeline.DepthStencilState;
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
+-import com.mojang.blaze3d.platform.BlendFactor;
+-import com.mojang.blaze3d.platform.CompareOp;
++import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
++import com.mojang.renderpearl.api.buffers.GpuBuffer;
++import com.mojang.renderpearl.api.pipeline.BlendFunction;
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.renderpearl.api.pipeline.DepthStencilState;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
++import com.mojang.renderpearl.api.pipeline.BlendFactor;
++import com.mojang.renderpearl.api.pipeline.CompareOp;
+ import com.mojang.blaze3d.systems.RenderSystem;
+ import com.mojang.blaze3d.vertex.BufferBuilder;
+ import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+@@ -68,7 +68,7 @@
+     int INITIAL_BUFFER_SIZE = 786432; // RenderType.SMALL_BUFFER_SIZE
+ 
+     /**
+-     * The {@link ByteBufferBuilder} backing the most recent {@link #begin(PrimitiveTopology, com.mojang.blaze3d.vertex.VertexFormat)}
++     * The {@link ByteBufferBuilder} backing the most recent {@link #begin(PrimitiveTopology, com.mojang.renderpearl.api.vertex.VertexFormat)}
+      * call. Rendering happens on a single thread and start/end pairs are strictly sequential,
+      * so one slot is sufficient; it is replaced (and closed) defensively on the next begin.
+      */
+@@ -148,7 +148,7 @@
+         IRenderer.color[3] = alpha;
+     }
+ 
+-    static BufferBuilder begin(PrimitiveTopology topology, com.mojang.blaze3d.vertex.VertexFormat format) {
++    static BufferBuilder begin(PrimitiveTopology topology, com.mojang.renderpearl.api.vertex.VertexFormat format) {
+         ByteBufferBuilder previous = ACTIVE_BYTE_BUFFER.get();
+         if (previous != null) {
+             // A previous begin/end pair was interrupted (e.g. an exception mid-render); don't leak it.
+@@ -172,7 +172,15 @@
+         try (GpuBuffer vertexBuffer = RenderSystem.getDevice().createBuffer(() -> "baritone vertex buffer", GpuBuffer.USAGE_VERTEX, meshData.vertexBuffer())) {
+             RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(renderType.primitiveTopology());
+             GpuBuffer indexBuffer = indices.getBuffer(indexCount);
+-            prepared.drawFromBuffer(vertexBuffer, indexBuffer, indices.type(), 0, 0, indexCount);
++            var draw = new net.minecraft.client.renderer.StagedVertexBuffer.ExecuteInfo(
++                    vertexBuffer, indexBuffer, indices.type(), 0, 0, indexCount, renderType.primitiveTopology());
++            var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
++            var encoder = RenderSystem.getDevice().createCommandEncoder();
++            try (var pass = encoder.createRenderPass(() -> "Baritone", target.getColorTextureView(),
++                    java.util.Optional.empty(), target.getDepthTextureView(), java.util.OptionalDouble.empty())) {
++                RenderSystem.bindDefaultUniforms(pass);
++                prepared.drawFromBuffer(draw, pass);
++            }
+         }
+     }
+ 
+--- a/baritone/utils/pathing/Avoidance.java
++++ b/baritone/utils/pathing/Avoidance.java
+@@ -23,7 +23,7 @@
+ import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.world.entity.Mob;
+-import net.minecraft.world.entity.monster.EnderMan;
++import net.minecraft.world.entity.monster.Enderman;
+ import net.minecraft.world.entity.monster.spider.Spider;
+ import net.minecraft.world.entity.monster.zombie.ZombifiedPiglin;
+ 
+@@ -76,7 +76,7 @@
+                     .filter(entity -> entity instanceof Mob)
+                     .filter(entity -> (!(entity instanceof Spider)) || ctx.player().getLightLevelDependentMagicValue() < 0.5)
+                     .filter(entity -> !(entity instanceof ZombifiedPiglin) || ((ZombifiedPiglin) entity).getLastHurtByMob() != null)
+-                    .filter(entity -> !(entity instanceof EnderMan) || ((EnderMan) entity).isCreepy())
++                    .filter(entity -> !(entity instanceof Enderman) || ((Enderman) entity).isCreepy())
+                     .forEach(entity -> res.add(new Avoidance(entity.blockPosition(), mobCoeff, Baritone.settings().mobAvoidanceRadius.value)));
+         }
+         return res;
+--- a/baritone/utils/PathRenderer.java
++++ b/baritone/utils/PathRenderer.java
+@@ -359,7 +359,7 @@
+         stack.translate(0.5D, 0.0D, 0.5D);
+         if (!translucent) {
+             stack.pushPose();
+-            stack.mulPose(Axis.YP.rotationDegrees(time * 2.25F - 45.0F));
++            stack.rotate(Axis.YP.rotationDegrees(time * 2.25F - 45.0F));
+         }
+ 
+         float v0 = -1.0F + scroll;
+--- a/com/autocarpet/AutoCarpet.java
++++ b/com/autocarpet/AutoCarpet.java
+@@ -57,7 +57,7 @@
+ 
+     /** 0 (无) 映射为未绑定按键, 其余按 KEYSYM 解析 */
+     static InputConstants.Key keyBinding(int code) {
+-        return code == 0 ? InputConstants.UNKNOWN : InputConstants.Type.KEYSYM.getOrCreate(code);
++        return code == 0 ? InputConstants.UNKNOWN : InputConstants.Type.KEYBOARD.getOrCreate(code);
+     }
+ 
+     private void onTick(Minecraft mc) {
+--- a/com/autocarpet/gui/ConfigScreen.java
++++ b/com/autocarpet/gui/ConfigScreen.java
+@@ -119,7 +119,7 @@
+ 
+     private static String keyLabel(int code) {
+         if (code == 0) return "无";
+-        return InputConstants.Type.KEYSYM.getOrCreate(code).getDisplayName().getString();
++        return InputConstants.Type.KEYBOARD.getOrCreate(code).getDisplayName().getString();
+     }
+ 
+     @Override
+--- a/com/autocarpet/util/BlockActions.java
++++ b/com/autocarpet/util/BlockActions.java
+@@ -25,10 +25,10 @@
+             Direction dir = Direction.UP;
+             BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(breaking), dir, breaking, false);
+             if (mc.gameMode.continueDestroyBlock(breaking, dir)) {
+-                mc.player.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
++                mc.player.swing(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+             } else {
+                 mc.gameMode.startDestroyBlock(breaking, dir);
+-                mc.player.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
++                mc.player.swing(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+             }
+             if (mc.level.getBlockState(breaking).isAir()) {
+                 breaking = null;
+--- a/com/autocarpet/util/PlaceUtils.java
++++ b/com/autocarpet/util/PlaceUtils.java
+@@ -160,7 +160,7 @@
+         boolean sneaking = isInteractiveBlock(state.getBlock()) && !mc.player.isShiftKeyDown();
+         if (sneaking) mc.player.setShiftKeyDown(true);
+         InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
+-        if (result.consumesAction()) mc.player.swing(InteractionHand.MAIN_HAND);
++        if (result.consumesAction()) mc.player.swing(InteractionHand.MAIN_HAND, net.minecraft.world.item.component.SwingAnimation.DEFAULT, false);
+         if (sneaking) mc.player.setShiftKeyDown(false);
+         return result.consumesAction();
+     }

@@ -1,7 +1,6 @@
 package com.autocarpet.carto;
 
 import com.autocarpet.util.Chat;
-import com.autocarpet.util.FindItemResult;
 import com.autocarpet.util.InvUtils;
 import com.autocarpet.util.PlaceUtils;
 import fi.dy.masa.litematica.data.DataManager;
@@ -33,11 +32,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 
 /**
  * 投影打印机 (移植自 Lotus af 打印机的「投影打印」模式, 供制图师调用)。
@@ -52,8 +50,6 @@ public class CarpetPrinter {
 
     private boolean active;
     private WorldSchematic schematicWorld;
-    /** 制图师提供的候选位置来源 (每 tick 重新计算) */
-    private Supplier<List<BlockPos>> supplier;
     /** 已选好面的待放置目标 (af.w) */
     private final List<PrintTarget> pending = new ArrayList<>();
     /** 位置 -> 放置失败冷却 (af.v) */
@@ -95,10 +91,6 @@ public class CarpetPrinter {
         this.scanCursor = 0;
     }
 
-    public void setSupplier(Supplier<List<BlockPos>> supplier) {
-        this.supplier = supplier;
-    }
-
     /** 每 tick 驱动 (Lotus af.onTickPost) */
     public void tick() {
         if (!this.active) return;
@@ -106,12 +98,15 @@ public class CarpetPrinter {
         this.cooldowns.entrySet().removeIf(entry -> entry.getValue() <= 0);
         if (mc.player == null || mc.level == null) return;
         try {
-            List<PrintTarget> list = this.collectTargets();
-            this.scan(list);
+            double range = Math.min(module.printerRange.get(), mc.player.blockInteractionRange());
+            List<PrintTarget> list = this.collectTargets(mc.player.getEyePosition(), range);
+            this.scan(list, range);
             this.place();
         } catch (Exception exception) {
             LOG.error("printer tick error", exception);
             Chat.error("打印出错: %s", exception.getMessage());
+        } finally {
+            this.pending.clear();
         }
     }
 
@@ -119,42 +114,20 @@ public class CarpetPrinter {
     // 收集目标 (Lotus af.z, 投影打印模式)
     // ------------------------------------------------------------------
 
-    private List<PrintTarget> collectTargets() {
-        double range = module.printerRange.get();
-        int intRange = (int) Math.ceil(range);
+    private List<PrintTarget> collectTargets(Vec3 eye, double range) {
         double maxDistSq = range * range;
         ArrayList<PrintTarget> result = new ArrayList<>();
-        List<BlockPos> positions;
-        if (this.supplier != null) {
-            positions = this.supplier.get();
-        } else {
-            positions = new ArrayList<>(intRange * intRange * intRange * 4);
-            BlockPos center = mc.player.blockPosition();
-            for (int dy = -intRange; dy < intRange; dy++) {
-                for (int dz = -intRange; dz <= intRange; dz++) {
-                    for (int dx = -intRange; dx <= intRange; dx++) {
-                        positions.add(center.offset(dx, dy, dz));
-                    }
-                }
-            }
-        }
-        if (positions == null) positions = Collections.emptyList();
-        for (BlockPos pos : positions) {
+        for (BlockPos pos : module.printPositions(eye, range)) {
             if (!DataManager.getRenderLayerRange().isPositionWithinRange(pos)) continue;
-            double distSq = mc.player.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos));
+            double distSq = eye.distanceToSqr(Vec3.atCenterOf(pos));
             if (distSq > maxDistSq) continue;
-            PrintTarget target = new PrintTarget(pos, distSq);
-            target.states = Collections.singletonList(this.schematicWorld.getBlockState(pos));
-            target.current = mc.level.getBlockState(pos);
-            result.add(target);
+            BlockState current = mc.level.getBlockState(pos);
+            if (PlaceUtils.isSolid(current) || !current.canBeReplaced() || this.cooldowns.containsKey(pos)) continue;
+            BlockState state = this.schematicWorld.getBlockState(pos);
+            if (state.isAir() || state.getBlock() == current.getBlock() || !(state.getBlock().asItem() instanceof BlockItem)) continue;
+            result.add(new PrintTarget(pos, distSq, state));
         }
-        if (this.supplier == null) {
-            if (module.printerNearest.get()) {
-                result.sort((a, b) -> Double.compare(a.dist, b.dist));
-            } else {
-                result.sort((a, b) -> Double.compare(b.dist, a.dist));
-            }
-        }
+        if (module.printerNearest.get()) result.sort(Comparator.comparingDouble(target -> target.dist));
         return result;
     }
 
@@ -162,8 +135,11 @@ public class CarpetPrinter {
     // 扫描: 挑出本 tick 要放的位置 (Lotus af.a(List<ab_0>))
     // ------------------------------------------------------------------
 
-    private void scan(List<PrintTarget> list) {
-        if (!this.pending.isEmpty() || list.isEmpty()) return;
+    private void scan(List<PrintTarget> list, double range) {
+        if (list.isEmpty()) {
+            this.scanCursor = 0;
+            return;
+        }
         int budget = module.faceCheckLimit.get();
         int size = list.size();
         int advanced = 0;
@@ -171,26 +147,15 @@ public class CarpetPrinter {
             PrintTarget target = list.get((this.scanCursor + i) % size);
             advanced++;
             BlockPos pos = target.pos;
-            // 26.2 (litematica 0.28 / malilib 0.29): LayerRange moved to malilib and getLayerMax() → getMaxLayerBoundary()
-            if (pos.getY() > DataManager.getRenderLayerRange().getMaxLayerBoundary()) continue;
-            BlockState current = target.current;
-            if (PlaceUtils.isSolid(current)) continue;
-            if ((module.placeTimeout.get() != 0 && this.cooldowns.containsKey(pos)) || !current.canBeReplaced()) continue;
-            for (BlockState state : target.states) {
-                if (state == null || state.isAir()) continue;
-                Block block = state.getBlock();
-                if (!(block.asItem() instanceof BlockItem)) continue;
-                if (!hasItem(block.asItem()) || entityBlocks(pos, state)) continue;
-                budget--;
-                Direction side = PlaceUtils.findPlaceSide(pos, module.printerRange.get());
-                if (side == null) break;
-                target.side = side;
-                this.pending.add(target);
-                break;
-            }
+            if (findInventorySlot(target.state.getBlock().asItem()) < 0 || entityBlocks(pos, target.state)) continue;
+            budget--;
+            Direction side = PlaceUtils.findPlaceSide(pos, range);
+            if (side == null) continue;
+            target.side = side;
+            this.pending.add(target);
             if (this.pending.size() >= module.printerCount.get()) break;
         }
-        this.scanCursor = (this.scanCursor + advanced) % size;
+        this.scanCursor = module.printerNearest.get() && !this.pending.isEmpty() ? 0 : (this.scanCursor + advanced) % size;
     }
 
     // ------------------------------------------------------------------
@@ -200,47 +165,31 @@ public class CarpetPrinter {
     private void place() {
         for (PrintTarget target : this.pending) {
             BlockPos pos = target.pos;
-            BlockState state = null;
-            Block block = null;
-            int slot = -1;
-            for (BlockState candidate : target.states) {
-                block = candidate.getBlock();
-                Item item = block.asItem();
-                int found = findInventorySlot(item);
-                if (found == -1) continue;
-                state = candidate;
-                slot = found;
-                break;
-            }
-            if (state == null) return;
+            BlockState state = target.state;
+            Block block = state.getBlock();
+            int slot = findInventorySlot(block.asItem());
+            if (slot < 0) continue;
             InvUtils.swapWithSelected(slot);
-            if (block instanceof SlabBlock) {
-                PlaceUtils.placeSlab(pos, state);
-            } else if (block instanceof StairBlock) {
-                PlaceUtils.placeStair(pos, state);
-            } else if (target.platform) {
-                placeGeneric(target, pos);
-            } else if (state.getProperties().contains(BlockStateProperties.FACING)) {
-                PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.FACING, target.side);
-            } else if (state.getProperties().contains(BlockStateProperties.HORIZONTAL_FACING)) {
-                PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.HORIZONTAL_FACING, target.side);
-            } else if (state.getProperties().contains(BlockStateProperties.FACING_HOPPER)) {
-                PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.FACING_HOPPER, target.side);
-            } else {
-                placeGeneric(target, pos);
+            try {
+                if (block instanceof SlabBlock) {
+                    PlaceUtils.placeSlab(pos, state);
+                } else if (block instanceof StairBlock) {
+                    PlaceUtils.placeStair(pos, state);
+                } else if (state.hasProperty(BlockStateProperties.FACING)) {
+                    PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.FACING, target.side);
+                } else if (state.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                    PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.HORIZONTAL_FACING, target.side);
+                } else if (state.hasProperty(BlockStateProperties.FACING_HOPPER)) {
+                    PlaceUtils.placeWithFacing(state, block, pos, BlockStateProperties.FACING_HOPPER, target.side);
+                } else {
+                    PlaceUtils.placeViaNeighbor(pos, target.side);
+                }
+                int timeout = module.placeTimeout.get();
+                if (timeout > 0) this.cooldowns.put(pos, timeout);
+            } finally {
+                InvUtils.swapWithSelected(slot);
             }
-            this.cooldowns.put(pos, module.placeTimeout.get());
-            InvUtils.swapWithSelected(slot);
             InvUtils.sendClosePacket();
-        }
-        this.pending.clear();
-    }
-
-    private static void placeGeneric(PrintTarget target, BlockPos pos) {
-        if (target.side != null) {
-            PlaceUtils.placeViaNeighbor(pos, target.side);
-        } else {
-            PlaceUtils.placeAuto(pos);
         }
     }
 
@@ -248,18 +197,13 @@ public class CarpetPrinter {
     // 工具 (Lotus ar_0.f / ar_0.e / at_0.a)
     // ------------------------------------------------------------------
 
-    /** 在整个物品栏 (0-44) 中找物品槽位 (Lotus ar_0.f) */
+    /** 在主物品栏和快捷栏找可交换的物品。 */
     private static int findInventorySlot(Item item) {
         if (item == net.minecraft.world.item.Items.AIR || mc.player == null) return -1;
-        for (int i = 0; i < 45; i++) {
+        for (int i = 0; i < InvUtils.MAIN_SIZE; i++) {
             if (mc.player.getInventory().getItem(i).getItem() == item) return i;
         }
         return -1;
-    }
-
-    /** 物品栏中是否有该物品 (Lotus ar_0.e) */
-    private static boolean hasItem(Item item) {
-        return findInventorySlot(item) != -1;
     }
 
     /** 放置位置是否被实体挡住 (Lotus at_0.a(BlockPos, BlockState)) */
@@ -286,14 +230,13 @@ public class CarpetPrinter {
     static class PrintTarget {
         final BlockPos pos;
         final double dist;
-        List<BlockState> states;
-        BlockState current;
-        boolean platform;
+        final BlockState state;
         Direction side;
 
-        PrintTarget(BlockPos pos, double dist) {
+        PrintTarget(BlockPos pos, double dist, BlockState state) {
             this.pos = pos;
             this.dist = dist;
+            this.state = state;
         }
     }
 }

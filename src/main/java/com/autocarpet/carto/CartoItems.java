@@ -19,7 +19,7 @@ public final class CartoItems {
 
     private static final Minecraft mc = Minecraft.getInstance();
 
-    /** 16 色地毯 (ColorCollection 顺序: white…black, 与 CarpetPalette.RGB 一致) */
+    /** 16 色地毯 (ColorCollection 顺序: white…black) */
     public static final List<Item> CARPETS = Items.CARPET.asList();
 
     /** 潜影盒容器 (含 16 色) */

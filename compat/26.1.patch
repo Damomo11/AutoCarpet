@@ -1,0 +1,636 @@
+--- a/baritone/api/command/manager/ICommandManager.java
++++ b/baritone/api/command/manager/ICommandManager.java
+@@ -21,7 +21,7 @@
+ import baritone.api.command.ICommand;
+ import baritone.api.command.argument.ICommandArgument;
+ import baritone.api.command.registry.Registry;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ 
+ import java.util.List;
+ import java.util.stream.Stream;
+--- a/baritone/api/Settings.java
++++ b/baritone/api/Settings.java
+@@ -23,8 +23,11 @@
+ import baritone.api.utils.TypeUtils;
+ import baritone.api.utils.gui.BaritoneToast;
+ import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.components.ChatComponent;
++import net.minecraft.client.multiplayer.chat.GuiMessageTag;
+ import net.minecraft.core.Vec3i;
+ import net.minecraft.network.chat.Component;
++import net.minecraft.network.chat.MessageSignature;
+ import net.minecraft.world.item.Item;
+ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.Blocks;
+@@ -1274,8 +1277,13 @@
+     @JavaOnly
+     public final Setting<Consumer<Component>> logger = new Setting<>((msg) -> {
+         try {
+-            // 26.2: Gui#getChat/ChatComponent client-side API was replaced by ChatListener#handleSystemMessage
+-            Minecraft.getInstance().gui.chatListener().handleSystemMessage(msg, false);
++            final GuiMessageTag tag = useMessageTag.value ? Helper.MESSAGE_TAG : null;
++            final ChatComponent chat = Minecraft.getInstance().gui.getChat();
++            if (tag != null) {
++                chat.addPlayerMessage(msg, new MessageSignature(new byte[MessageSignature.BYTES]), tag);
++            } else {
++                chat.addClientSystemMessage(msg);
++            }
+         } catch (Throwable t) {
+             LOGGER.warn("Failed to log message to chat: " + msg.getString(), t);
+         }
+--- a/baritone/api/utils/gui/BaritoneToast.java
++++ b/baritone/api/utils/gui/BaritoneToast.java
+@@ -24,7 +24,6 @@
+ public class BaritoneToast {
+     private static final SystemToast.SystemToastId BARITONE_TOAST_ID = new SystemToast.SystemToastId(5000L);
+     public static void addOrUpdate(Component title, Component subtitle) {
+-        // 26.2: Minecraft#getToastManager moved to Gui#toastManager
+-        SystemToast.addOrUpdate(Minecraft.getInstance().gui.toastManager(), BARITONE_TOAST_ID, title, subtitle);
++        SystemToast.addOrUpdate(Minecraft.getInstance().getToastManager(), BARITONE_TOAST_ID, title, subtitle);
+     }
+ }
+--- a/baritone/Baritone.java
++++ b/baritone/Baritone.java
+@@ -245,7 +245,7 @@
+         new Thread(() -> {
+             try {
+                 Thread.sleep(100);
+-                mc.execute(() -> mc.gui.setScreen(new GuiClick()));
++                mc.execute(() -> mc.setScreen(new GuiClick()));
+             } catch (Exception ignored) {}
+         }).start();
+     }
+--- a/baritone/cache/CachedChunk.java
++++ b/baritone/cache/CachedChunk.java
+@@ -40,8 +40,7 @@
+  */
+ public final class CachedChunk {
+ 
+-    public static final ImmutableSet<Block> BLOCKS_TO_KEEP_TRACK_OF = ImmutableSet.<Block>builder()
+-            .add(
++    public static final ImmutableSet<Block> BLOCKS_TO_KEEP_TRACK_OF = ImmutableSet.of(
+             Blocks.ENDER_CHEST,
+             Blocks.FURNACE,
+             Blocks.CHEST,
+@@ -50,10 +49,23 @@
+             Blocks.END_PORTAL_FRAME,
+             Blocks.SPAWNER,
+             Blocks.BARRIER,
+-            Blocks.OBSERVER)
+-            // 26.2: colored shulker boxes and beds became ColorCollection fields
+-            .addAll(Blocks.DYED_SHULKER_BOX.asList())
+-            .add(
++            Blocks.OBSERVER,
++            Blocks.WHITE_SHULKER_BOX,
++            Blocks.ORANGE_SHULKER_BOX,
++            Blocks.MAGENTA_SHULKER_BOX,
++            Blocks.LIGHT_BLUE_SHULKER_BOX,
++            Blocks.YELLOW_SHULKER_BOX,
++            Blocks.LIME_SHULKER_BOX,
++            Blocks.PINK_SHULKER_BOX,
++            Blocks.GRAY_SHULKER_BOX,
++            Blocks.LIGHT_GRAY_SHULKER_BOX,
++            Blocks.CYAN_SHULKER_BOX,
++            Blocks.PURPLE_SHULKER_BOX,
++            Blocks.BLUE_SHULKER_BOX,
++            Blocks.BROWN_SHULKER_BOX,
++            Blocks.GREEN_SHULKER_BOX,
++            Blocks.RED_SHULKER_BOX,
++            Blocks.BLACK_SHULKER_BOX,
+             Blocks.NETHER_PORTAL,
+             Blocks.HOPPER,
+             Blocks.BEACON,
+@@ -74,9 +86,23 @@
+             Blocks.WITHER_SKELETON_SKULL,
+             Blocks.WITHER_SKELETON_WALL_SKULL,
+             Blocks.ENCHANTING_TABLE,
+-            Blocks.ANVIL)
+-            .addAll(Blocks.BED.asList())
+-            .add(
++            Blocks.ANVIL,
++            Blocks.WHITE_BED,
++            Blocks.ORANGE_BED,
++            Blocks.MAGENTA_BED,
++            Blocks.LIGHT_BLUE_BED,
++            Blocks.YELLOW_BED,
++            Blocks.LIME_BED,
++            Blocks.PINK_BED,
++            Blocks.GRAY_BED,
++            Blocks.LIGHT_GRAY_BED,
++            Blocks.CYAN_BED,
++            Blocks.PURPLE_BED,
++            Blocks.BLUE_BED,
++            Blocks.BROWN_BED,
++            Blocks.GREEN_BED,
++            Blocks.RED_BED,
++            Blocks.BLACK_BED,
+             Blocks.DRAGON_EGG,
+             Blocks.JUKEBOX,
+             Blocks.END_GATEWAY,
+@@ -84,7 +110,7 @@
+             Blocks.NETHER_WART,
+             Blocks.LADDER,
+             Blocks.VINE
+-            ).build();
++    );
+ 
+     public final int height;
+ 
+--- a/baritone/cache/WorldProvider.java
++++ b/baritone/cache/WorldProvider.java
+@@ -22,7 +22,7 @@
+ import baritone.api.utils.IPlayerContext;
+ import net.minecraft.client.multiplayer.ServerData;
+ import net.minecraft.resources.Identifier;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.storage.LevelResource;
+ import org.apache.commons.lang3.SystemUtils;
+--- a/baritone/command/defaults/RenderCommand.java
++++ b/baritone/command/defaults/RenderCommand.java
+@@ -22,8 +22,6 @@
+ import baritone.api.command.argument.IArgConsumer;
+ import baritone.api.command.exception.CommandException;
+ import baritone.api.utils.BetterBlockPos;
+-import net.minecraft.client.multiplayer.ClientLevel;
+-import net.minecraft.core.SectionPos;
+ 
+ import java.util.Arrays;
+ import java.util.List;
+@@ -40,17 +38,14 @@
+         args.requireMax(0);
+         BetterBlockPos origin = ctx.playerFeet();
+         int renderDistance = (ctx.minecraft().options.renderDistance().get() + 1) * 16;
+-        // 26.2: LevelRenderer#setBlocksDirty was replaced by ClientLevel#setSectionRangeDirty (section coords)
+-        if (ctx.world() instanceof ClientLevel level) {
+-            level.setSectionRangeDirty(
+-                    SectionPos.blockToSectionCoord(origin.x - renderDistance),
+-                    level.getMinSectionY(),
+-                    SectionPos.blockToSectionCoord(origin.z - renderDistance),
+-                    SectionPos.blockToSectionCoord(origin.x + renderDistance),
+-                    level.getMaxSectionY(),
+-                    SectionPos.blockToSectionCoord(origin.z + renderDistance)
+-            );
+-        }
++        ctx.minecraft().levelRenderer.setBlocksDirty(
++                origin.x - renderDistance,
++                ctx.world().getMinY(),
++                origin.z - renderDistance,
++                origin.x + renderDistance,
++                ctx.world().getMaxY(),
++                origin.z + renderDistance
++        );
+         logDirect("Done");
+     }
+ 
+--- a/baritone/command/ExampleBaritoneControl.java
++++ b/baritone/command/ExampleBaritoneControl.java
+@@ -38,7 +38,7 @@
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.network.chat.HoverEvent;
+ import net.minecraft.network.chat.MutableComponent;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ import net.minecraft.util.Util;
+ 
+ import java.util.List;
+--- a/baritone/command/manager/CommandManager.java
++++ b/baritone/command/manager/CommandManager.java
+@@ -30,7 +30,7 @@
+ import baritone.command.argument.ArgConsumer;
+ import baritone.command.argument.CommandArguments;
+ import baritone.command.defaults.DefaultCommands;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ 
+ import java.util.List;
+ import java.util.Locale;
+--- a/baritone/launch/mixins/MixinFireworkRocketEntity.java
++++ b/baritone/launch/mixins/MixinFireworkRocketEntity.java
+@@ -20,7 +20,7 @@
+ import baritone.utils.accessor.IFireworkRocketEntity;
+ import net.minecraft.network.syncher.EntityDataAccessor;
+ import net.minecraft.world.entity.Entity;
+-import net.minecraft.world.entity.EntityTypes;
++import net.minecraft.world.entity.EntityType;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+ import net.minecraft.world.level.Level;
+@@ -44,7 +44,7 @@
+     public abstract boolean isAttachedToEntity();
+ 
+     private MixinFireworkRocketEntity(Level level) {
+-        super(EntityTypes.FIREWORK_ROCKET, level);
++        super(EntityType.FIREWORK_ROCKET, level);
+     }
+ 
+     @Override
+--- a/baritone/launch/mixins/MixinMinecraft.java
++++ b/baritone/launch/mixins/MixinMinecraft.java
+@@ -24,7 +24,6 @@
+ import baritone.api.event.events.WorldEvent;
+ import baritone.api.event.events.type.EventState;
+ import net.minecraft.client.Minecraft;
+-import net.minecraft.client.gui.Gui;
+ import net.minecraft.client.gui.screens.Screen;
+ import net.minecraft.client.multiplayer.ClientLevel;
+ import net.minecraft.client.player.LocalPlayer;
+@@ -63,13 +62,12 @@
+         BaritoneAPI.getProvider().getPrimaryBaritone();
+     }
+ 
+-    // 26.2: Minecraft#screen was moved into Gui (Gui#screen()); the tick() anchor is now the INVOKE
+-    // of Gui#screen() that guards handleKeybinds (after the first missTime PUTFIELD).
+-    @Inject(
+-            method = "tick",
+-            at = @At(
+-                    value = "INVOKE",
+-                    target = "Lnet/minecraft/client/gui/Gui;screen()Lnet/minecraft/client/gui/screens/Screen;",
++    @Inject(
++            method = "tick",
++            at = @At(
++                    value = "FIELD",
++                    opcode = Opcodes.GETFIELD,
++                    target = "net/minecraft/client/Minecraft.screen:Lnet/minecraft/client/gui/screens/Screen;",
+                     ordinal = 0,
+                     shift = At.Shift.BEFORE
+             ),
+@@ -77,7 +75,7 @@
+                     from = @At(
+                             value = "FIELD",
+                             opcode = Opcodes.PUTFIELD,
+-                            target = "Lnet/minecraft/client/Minecraft;missTime:I"
++                            target = "net/minecraft/client/Minecraft.missTime:I"
+                     )
+             )
+     )
+@@ -164,18 +162,17 @@
+         );
+     }
+ 
+-    // 26.2: redirects Gui#screen() inside the overlay/keybinds guard instead of the removed
+-    // Minecraft#screen field read.
+     @Redirect(
+             method = "tick",
+             at = @At(
+-                    value = "INVOKE",
+-                    target = "Lnet/minecraft/client/gui/Gui;screen()Lnet/minecraft/client/gui/screens/Screen;"
++                    value = "FIELD",
++                    opcode = Opcodes.GETFIELD,
++                    target = "Lnet/minecraft/client/Minecraft;screen:Lnet/minecraft/client/gui/screens/Screen;"
+             ),
+             slice = @Slice(
+                     from = @At(
+                             value = "INVOKE",
+-                            target = "Lnet/minecraft/client/gui/Gui;overlay()Lnet/minecraft/client/gui/screens/Overlay;"
++                            target = "Lnet/minecraft/client/gui/components/DebugScreenOverlay;showDebugScreen()Z"
+                     ),
+                     to = @At(
+                             value = "CONSTANT",
+@@ -183,12 +180,12 @@
+                     )
+             )
+     )
+-    private Screen passEvents(Gui gui) {
++    private Screen passEvents(Minecraft instance) {
+         // allow user input is only the primary baritone
+         if (BaritoneAPI.getProvider().getPrimaryBaritone().getPathingBehavior().isPathing() && player != null) {
+             return null;
+         }
+-        return gui.screen();
++        return instance.screen;
+     }
+ 
+     // TODO
+--- a/baritone/launch/mixins/MixinWorldRenderer.java
++++ b/baritone/launch/mixins/MixinWorldRenderer.java
+@@ -25,6 +25,7 @@
+ import com.mojang.blaze3d.vertex.PoseStack;
+ import net.minecraft.client.DeltaTracker;
+ import net.minecraft.client.renderer.LevelRenderer;
++import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+ import net.minecraft.client.renderer.state.level.CameraRenderState;
+ import org.joml.Matrix4f;
+ import org.joml.Matrix4fc;
+@@ -41,12 +42,11 @@
+ @Mixin(LevelRenderer.class)
+ public class MixinWorldRenderer {
+ 
+-    // 26.2: LevelRenderer#renderLevel was renamed to render and lost its ChunkSectionsToRender parameter
+     @Inject(
+-            method = "render",
++            method = "renderLevel",
+             at = @At("RETURN")
+     )
+-    private void onStartHand(final GraphicsResourceAllocator graphicsResourceAllocator, final DeltaTracker deltaTracker, final boolean bl, final CameraRenderState cameraRenderState, final Matrix4fc worldMatrix, final GpuBufferSlice gpuBufferSlice, final Vector4f vector4f, final boolean bl2, final CallbackInfo ci) {
++    private void onStartHand(final GraphicsResourceAllocator graphicsResourceAllocator, final DeltaTracker deltaTracker, final boolean bl, final CameraRenderState cameraRenderState, final Matrix4fc worldMatrix, final GpuBufferSlice gpuBufferSlice, final Vector4f vector4f, final boolean bl2, final ChunkSectionsToRender chunkSectionsToRender, final CallbackInfo ci) {
+         for (IBaritone ibaritone : BaritoneAPI.getProvider().getAllBaritones()) {
+             PoseStack poseStack = new PoseStack();
+             poseStack.mulPose(worldMatrix);
+--- a/baritone/pathing/path/PathExecutor.java
++++ b/baritone/pathing/path/PathExecutor.java
+@@ -34,7 +34,7 @@
+ import baritone.utils.BlockStateInterface;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Vec3i;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ import net.minecraft.world.phys.Vec3;
+ import java.util.*;
+ 
+--- a/baritone/process/BuilderProcess.java
++++ b/baritone/process/BuilderProcess.java
+@@ -45,7 +45,7 @@
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.core.Vec3i;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ import net.minecraft.world.InteractionHand;
+ import net.minecraft.world.item.BlockItem;
+ import net.minecraft.world.item.ItemStack;
+--- a/baritone/process/elytra/ElytraBehavior.java
++++ b/baritone/process/elytra/ElytraBehavior.java
+@@ -246,7 +246,7 @@
+                             final Throwable cause = ex.getCause();
+                             if (cause instanceof PathCalculationException) {
+                                 logDirect("Failed to compute next segment");
+-                                if (ctx.player().distanceToSqr(Vec3.atCenterOf(pathStart)) < 16 * 16) {
++                                if (ctx.player().distanceToSqr(pathStart.getCenter()) < 16 * 16) {
+                                     logVerbose("Player is near the segment start, therefore repeating this calculation is pointless. Marking as complete");
+                                     completePath = true;
+                                 }
+--- a/baritone/process/ElytraProcess.java
++++ b/baritone/process/ElytraProcess.java
+@@ -141,7 +141,7 @@
+         }
+         if (ctx.player().isFallFlying() && this.state != State.LANDING && (this.behavior.pathManager.isComplete() || safetyLanding)) {
+             final BetterBlockPos last = this.behavior.pathManager.path.getLast();
+-            if (last != null && (ctx.player().position().distanceToSqr(Vec3.atCenterOf(last)) < (48 * 48) || safetyLanding) && (!goingToLandingSpot || (safetyLanding && this.landingSpot == null))) {
++            if (last != null && (ctx.player().position().distanceToSqr(last.getCenter()) < (48 * 48) || safetyLanding) && (!goingToLandingSpot || (safetyLanding && this.landingSpot == null))) {
+                 logDirect("Path complete, picking a nearby safe landing spot...");
+                 BetterBlockPos landingSpot = findSafeLandingSpot(ctx.playerFeet());
+                 // if this fails we will just keep orbiting the last node until we run out of rockets or the user intervenes
+@@ -152,7 +152,7 @@
+                 this.goingToLandingSpot = true;
+             }
+ 
+-            if (last != null && ctx.player().position().distanceToSqr(Vec3.atCenterOf(last)) < 1) {
++            if (last != null && ctx.player().position().distanceToSqr(last.getCenter()) < 1) {
+                 if (Baritone.settings().notificationOnPathComplete.value && !reachedGoal) {
+                     logNotification("Pathing complete", false);
+                 }
+--- a/baritone/utils/IRenderer.java
++++ b/baritone/utils/IRenderer.java
+@@ -22,25 +22,17 @@
+ import baritone.utils.accessor.IEntityRenderManager;
+ import baritone.utils.accessor.IRenderPipelines;
+ import baritone.utils.accessor.IRenderType;
+-import com.mojang.blaze3d.PrimitiveTopology;
+-import com.mojang.blaze3d.buffers.GpuBuffer;
+ import com.mojang.blaze3d.pipeline.BlendFunction;
+ import com.mojang.blaze3d.pipeline.ColorTargetState;
+ import com.mojang.blaze3d.pipeline.DepthStencilState;
+ import com.mojang.blaze3d.pipeline.RenderPipeline;
+-import com.mojang.blaze3d.platform.BlendFactor;
+ import com.mojang.blaze3d.platform.CompareOp;
+-import com.mojang.blaze3d.systems.RenderSystem;
+-import com.mojang.blaze3d.vertex.BufferBuilder;
+-import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+-import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+-import com.mojang.blaze3d.vertex.MeshData;
+-import com.mojang.blaze3d.vertex.PoseStack;
++import com.mojang.blaze3d.platform.DestFactor;
++import com.mojang.blaze3d.platform.SourceFactor;
++import com.mojang.blaze3d.vertex.*;
+ import net.minecraft.client.Minecraft;
+-import net.minecraft.client.renderer.BindGroupLayouts;
+ import net.minecraft.client.renderer.RenderPipelines;
+ import net.minecraft.client.renderer.blockentity.BeaconRenderer;
+-import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+ import net.minecraft.client.renderer.rendertype.RenderSetup;
+ import net.minecraft.client.renderer.rendertype.RenderType;
+ import net.minecraft.client.renderer.rendertype.RenderTypes;
+@@ -53,34 +45,16 @@
+ import java.awt.*;
+ import java.util.function.BiFunction;
+ 
+-/**
+- * Ported to the Minecraft 26.2 render backend:
+- * <ul>
+- *     <li>{@code Tesselator} was removed; {@link BufferBuilder} is now constructed over a {@link ByteBufferBuilder}.</li>
+- *     <li>{@code VertexFormat.Mode} became {@link PrimitiveTopology}.</li>
+- *     <li>{@code SourceFactor}/{@code DestFactor} were merged into {@link BlendFactor}.</li>
+- *     <li>{@code RenderType#draw(MeshData)} was removed; this interface now provides a compatible
+- *     immediate-draw path built on {@link RenderType#prepare()} and {@link PreparedRenderType#drawFromBuffer}.</li>
+- * </ul>
+- */
+ public interface IRenderer {
+ 
+-    int INITIAL_BUFFER_SIZE = 786432; // RenderType.SMALL_BUFFER_SIZE
+-
+-    /**
+-     * The {@link ByteBufferBuilder} backing the most recent {@link #begin(PrimitiveTopology, com.mojang.blaze3d.vertex.VertexFormat)}
+-     * call. Rendering happens on a single thread and start/end pairs are strictly sequential,
+-     * so one slot is sufficient; it is replaced (and closed) defensively on the next begin.
+-     */
+-    ThreadLocal<ByteBufferBuilder> ACTIVE_BYTE_BUFFER = new ThreadLocal<>();
+-
++    Tesselator tessellator = Tesselator.getInstance();
+     IEntityRenderManager renderManager = (IEntityRenderManager) Minecraft.getInstance().getEntityRenderDispatcher();
+     Settings settings = BaritoneAPI.getSettings();
+     BlendFunction BARITONE_LINES_BLEND = new BlendFunction(
+-        BlendFactor.SRC_ALPHA,
+-        BlendFactor.ONE_MINUS_SRC_ALPHA,
+-        BlendFactor.ONE,
+-        BlendFactor.ZERO
++        SourceFactor.SRC_ALPHA,
++        DestFactor.ONE_MINUS_SRC_ALPHA,
++        SourceFactor.ONE,
++        DestFactor.ZERO
+     );
+ 
+     RenderPipeline.Snippet BARITONE_LINES_SNIPPET = RenderPipeline.builder(((IRenderPipelines) new RenderPipelines()).getLinesSnippet())
+@@ -92,9 +66,8 @@
+     RenderPipeline.Snippet BARITONE_BEACON_BEAM_SNIPPET = RenderPipeline.builder(((IRenderPipelines) new RenderPipelines()).getMatricesFogSnippet())
+             .withVertexShader("core/rendertype_beacon_beam")
+             .withFragmentShader("core/rendertype_beacon_beam")
+-            .withBindGroupLayout(BindGroupLayouts.SAMPLER0)
+-            .withVertexBinding(0, DefaultVertexFormat.BLOCK)
+-            .withPrimitiveTopology(PrimitiveTopology.QUADS)
++            .withSampler("Sampler0")
++            .withVertexFormat(DefaultVertexFormat.BLOCK, VertexFormat.Mode.QUADS)
+             .buildSnippet();
+ 
+     RenderPipeline BEACON_BEAM_OPAQUE = ((IRenderPipelines) new RenderPipelines()).baritone$registerPipeline(RenderPipeline.builder(BARITONE_BEACON_BEAM_SNIPPET)
+@@ -117,6 +90,7 @@
+             .withLocation("pipelines/baritone_lines_with_depth")
+             .withDepthStencilState(new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, false))
+             .build())
++            .bufferSize(256)
+             .createRenderSetup()
+     );
+     RenderType linesNoDepthRenderType = ((IRenderType) RenderTypes.lines()).createRenderType(
+@@ -125,6 +99,7 @@
+                 .withLocation("pipelines/baritone_lines_no_depth")
+                 .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, false))
+                 .build())
++            .bufferSize(256)
+             .createRenderSetup()
+     );
+ 
+@@ -148,37 +123,9 @@
+         IRenderer.color[3] = alpha;
+     }
+ 
+-    static BufferBuilder begin(PrimitiveTopology topology, com.mojang.blaze3d.vertex.VertexFormat format) {
+-        ByteBufferBuilder previous = ACTIVE_BYTE_BUFFER.get();
+-        if (previous != null) {
+-            // A previous begin/end pair was interrupted (e.g. an exception mid-render); don't leak it.
+-            previous.close();
+-        }
+-        ByteBufferBuilder byteBufferBuilder = new ByteBufferBuilder(INITIAL_BUFFER_SIZE);
+-        ACTIVE_BYTE_BUFFER.set(byteBufferBuilder);
+-        return new BufferBuilder(byteBufferBuilder, topology, format);
+-    }
+-
+-    /**
+-     * Replacement for the removed {@code RenderType#draw(MeshData)}: uploads the mesh to a
+-     * transient GPU buffer and issues an immediate draw with the render type's prepared state.
+-     */
+-    static void draw(RenderType renderType, MeshData meshData) {
+-        if (meshData == null || meshData.drawState().vertexCount() == 0) {
+-            return;
+-        }
+-        int indexCount = meshData.drawState().indexCount();
+-        PreparedRenderType prepared = renderType.prepare();
+-        try (GpuBuffer vertexBuffer = RenderSystem.getDevice().createBuffer(() -> "baritone vertex buffer", GpuBuffer.USAGE_VERTEX, meshData.vertexBuffer())) {
+-            RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(renderType.primitiveTopology());
+-            GpuBuffer indexBuffer = indices.getBuffer(indexCount);
+-            prepared.drawFromBuffer(vertexBuffer, indexBuffer, indices.type(), 0, 0, indexCount);
+-        }
+-    }
+-
+     static BufferBuilder startLines(Color color, float alpha) {
+         glColor(color, alpha);
+-        return begin(PrimitiveTopology.LINES, DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH);
++        return tessellator.begin(VertexFormat.Mode.LINES, DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH);
+     }
+ 
+     static BufferBuilder startLines(Color color) {
+@@ -186,26 +133,24 @@
+     }
+ 
+     static void endLines(BufferBuilder bufferBuilder, boolean ignoredDepth) {
+-        endBuffer(bufferBuilder, ignoredDepth ? linesNoDepthRenderType : linesWithDepthRenderType);
++        MeshData meshData = bufferBuilder.build();
++        if (meshData != null) {
++            if (ignoredDepth) {
++                linesNoDepthRenderType.draw(meshData);
++            } else {
++                linesWithDepthRenderType.draw(meshData);
++            }
++        }
+     }
+ 
+     static BufferBuilder startBlockQuads() {
+-        return begin(PrimitiveTopology.QUADS, DefaultVertexFormat.BLOCK);
++        return tessellator.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.BLOCK);
+     }
+ 
+     static void endBuffer(BufferBuilder bufferBuilder, RenderType renderType) {
+         MeshData meshData = bufferBuilder.build();
+-        ByteBufferBuilder byteBufferBuilder = ACTIVE_BYTE_BUFFER.get();
+-        ACTIVE_BYTE_BUFFER.set(null);
+-        try {
+-            draw(renderType, meshData);
+-        } finally {
+-            if (meshData != null) {
+-                meshData.close();
+-            }
+-            if (byteBufferBuilder != null) {
+-                byteBufferBuilder.close();
+-            }
++        if (meshData != null) {
++            renderType.draw(meshData);
+         }
+     }
+ 
+--- a/baritone/utils/PathRenderer.java
++++ b/baritone/utils/PathRenderer.java
+@@ -74,8 +74,8 @@
+         if (ctx.world() == null) {
+             return;
+         }
+-        if (ctx.minecraft().gui.screen() instanceof GuiClick) {
+-            ((GuiClick) ctx.minecraft().gui.screen()).onRender(event.getModelViewStack(), event.getProjectionMatrix());
++        if (ctx.minecraft().screen instanceof GuiClick) {
++            ((GuiClick) ctx.minecraft().screen).onRender(event.getModelViewStack(), event.getProjectionMatrix());
+         }
+ 
+         final float partialTicks = event.getPartialTicks();
+--- a/baritone/utils/schematic/litematica/LitematicaHelper.java
++++ b/baritone/utils/schematic/litematica/LitematicaHelper.java
+@@ -28,7 +28,7 @@
+ import fi.dy.masa.litematica.world.WorldSchematic;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Vec3i;
+-import baritone.api.utils.Tuple;
++import net.minecraft.util.Tuple;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.block.Mirror;
+ import net.minecraft.world.level.block.Rotation;
+--- a/com/autocarpet/carto/CartoItems.java
++++ b/com/autocarpet/carto/CartoItems.java
+@@ -8,6 +8,7 @@
+ import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
+ import net.minecraft.world.item.MapItem;
+ 
++import java.util.Arrays;
+ import java.util.List;
+ 
+ /**
+@@ -19,12 +20,23 @@
+ 
+     private static final Minecraft mc = Minecraft.getInstance();
+ 
+-    /** 16 色地毯 (ColorCollection 顺序: white…black) */
+-    public static final List<Item> CARPETS = Items.CARPET.asList();
++    /** 16 色地毯 */
++    public static final List<Item> CARPETS = Arrays.asList(
++            Items.WHITE_CARPET, Items.ORANGE_CARPET, Items.MAGENTA_CARPET, Items.LIGHT_BLUE_CARPET,
++            Items.YELLOW_CARPET, Items.LIME_CARPET, Items.PINK_CARPET, Items.GRAY_CARPET,
++            Items.LIGHT_GRAY_CARPET, Items.CYAN_CARPET, Items.PURPLE_CARPET, Items.BLUE_CARPET,
++            Items.BROWN_CARPET, Items.GREEN_CARPET, Items.RED_CARPET, Items.BLACK_CARPET);
+ 
+     /** 潜影盒容器 (含 16 色) */
+     public static boolean isShulkerBox(Item item) {
+-        return item == Items.SHULKER_BOX || Items.DYED_SHULKER_BOX.asList().contains(item);
++        return item == Items.SHULKER_BOX || item == Items.WHITE_SHULKER_BOX || item == Items.ORANGE_SHULKER_BOX
++                || item == Items.MAGENTA_SHULKER_BOX || item == Items.LIGHT_BLUE_SHULKER_BOX
++                || item == Items.YELLOW_SHULKER_BOX || item == Items.LIME_SHULKER_BOX
++                || item == Items.PINK_SHULKER_BOX || item == Items.GRAY_SHULKER_BOX
++                || item == Items.LIGHT_GRAY_SHULKER_BOX || item == Items.CYAN_SHULKER_BOX
++                || item == Items.PURPLE_SHULKER_BOX || item == Items.BLUE_SHULKER_BOX
++                || item == Items.BROWN_SHULKER_BOX || item == Items.GREEN_SHULKER_BOX
++                || item == Items.RED_SHULKER_BOX || item == Items.BLACK_SHULKER_BOX;
+     }
+ 
+     /** 是否地毯 */
+--- a/com/autocarpet/util/GameScreens.java
++++ b/com/autocarpet/util/GameScreens.java
+@@ -9,10 +9,10 @@
+     }
+ 
+     public static Screen current(Minecraft client) {
+-        return client.gui.screen();
++        return client.screen;
+     }
+ 
+     public static void set(Minecraft client, Screen screen) {
+-        client.gui.setScreen(screen);
++        client.setScreen(screen);
+     }
+ }

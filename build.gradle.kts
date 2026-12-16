@@ -1,5 +1,5 @@
 plugins {
-    id("net.fabricmc.fabric-loom") version "1.18.+"
+    id("net.fabricmc.fabric-loom") version "1.18.4"
 }
 
 val minecraftVersion = providers.gradleProperty("minecraft_version").get()
@@ -10,6 +10,7 @@ val litematicaVersion = providers.gradleProperty("litematica_version").get()
 val modmenuVersion = providers.gradleProperty("modmenu_version").get()
 val jdkVersion = providers.gradleProperty("jdk_version").get().toInt()
 val modVersion = providers.gradleProperty("mod_version").get()
+val localPathfinder = providers.gradleProperty("nether_pathfinder_dir")
 
 base {
     archivesName = "autocarpet"
@@ -18,6 +19,12 @@ base {
 }
 
 repositories {
+    if (localPathfinder.isPresent) {
+        exclusiveContent {
+            forRepository { flatDir { dirs(localPathfinder.get()) } }
+            filter { includeModule("dev.babbaj", "nether-pathfinder") }
+        }
+    }
     maven {
         name = "Fabric"
         url = uri("https://maven.fabricmc.net/")
@@ -70,4 +77,22 @@ java {
 tasks.withType<JavaCompile>().configureEach {
     options.encoding = "UTF-8"
     options.compilerArgs.addAll(listOf("-Xmaxerrs", "1000"))
+}
+
+// The other two variants reuse the Java libraries and tooling of the main build.
+val mainClasspath = sourceSets.main.get().compileClasspath
+val baseJar = tasks.jar.flatMap { it.archiveFile }
+val javac = javaToolchains.compilerFor(java.toolchain)
+tasks.register<Exec>("universalJar") {
+    group = "build"
+    description = "Compile the 26.1 and 26.3 variants and package all three for Fabric."
+    dependsOn(tasks.jar)
+    val classpathFile = layout.buildDirectory.file("base-classpath.txt")
+    val cache = gradle.gradleUserHomeDir.resolve("caches/fabric-loom")
+    val python = providers.gradleProperty("python").orElse("python")
+    doFirst {
+        classpathFile.get().asFile.writeText(mainClasspath.asPath)
+        commandLine(python.get(), "tools/universal.py", baseJar.get().asFile, cache,
+            javac.get().executablePath.asFile, gradle.startParameter.isOffline.toString())
+    }
 }

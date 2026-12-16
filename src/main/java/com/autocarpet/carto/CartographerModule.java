@@ -1,5 +1,7 @@
 package com.autocarpet.carto;
 
+import com.autocarpet.util.GameScreens;
+import com.mojang.blaze3d.platform.InputConstants;
 import baritone.api.BaritoneAPI;
 import baritone.api.IBaritone;
 import baritone.api.Settings;
@@ -19,7 +21,6 @@ import com.autocarpet.util.Names;
 import com.autocarpet.util.PlaceUtils;
 import com.autocarpet.util.Rotations;
 import fi.dy.masa.litematica.data.DataManager;
-import fi.dy.masa.litematica.data.SchematicHolder;
 import fi.dy.masa.litematica.schematic.LitematicaSchematic;
 import fi.dy.masa.litematica.schematic.placement.SchematicPlacement;
 import fi.dy.masa.litematica.schematic.placement.SchematicPlacementManager;
@@ -28,9 +29,11 @@ import fi.dy.masa.litematica.world.WorldSchematic;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.inventory.AnvilScreen;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 import net.minecraft.world.InteractionHand;
@@ -45,6 +48,7 @@ import net.minecraft.world.inventory.ShulkerBoxMenu;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.MapPostProcessing;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.AnvilBlock;
@@ -52,22 +56,18 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.entity.EntityTypeTest;
+import net.minecraft.world.level.saveddata.maps.MapId;
 
-import net.minecraft.world.item.MapItem;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -142,6 +142,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         DRAW,
         /** 制图台锁定地图 */
         LOCK,
+        LOCK_VERIFY,
         /** 放入成品地图 */
         PUT,
         /** 放入后确认: 关箱原地等待 5 秒再复检背包, 仍有成品则回 PUT 继续放 */
@@ -206,8 +207,8 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     /** 打印停滞首次告警的 tick (持续 1 分钟未恢复则整体重启模块), -1 表示当前未停滞 */
     private long printStuckSinceTick = -1L;
     private int walkingTicks;
-    private BlockPos lastGoal;
-    private int lastGoalRange;
+    private GoalNear walkingGoal;
+    private BlockPos walkingPosition;
 
     // ------------------------------------------------------------------
     // 通用字段 (Lotus u_0)
@@ -223,6 +224,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     // 制图师字段 (Lotus s_0)
     // ------------------------------------------------------------------
     private BlockPos mapOrigin;
+    private ClientLevel initializedLevel;
     private BlockPos mapCenter;
     private BlockPos supplyChest;
     private BlockPos outputChest;
@@ -245,7 +247,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     private BlockPos anvilPos;
     private String mapName;
 
-    private static final Path MOMOMAP_DIR = DataManager.getSchematicsBaseDirectory().resolve("momomap");
     private Path currentQueueFile;
     private SchematicPlacement currentPlacement;
     private String currentMapBaseName;
@@ -257,6 +258,11 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     private int outputFailCount;
     /** 本轮成品地图是否已完成锁定 (客户端地图数据不可靠, 锁定状态由状态机自己跟踪) */
     private boolean mapLocked;
+    private MapId taskMapId;
+    private Set<MapId> mapsBeforeAction;
+    private int emptyMapsBeforeDraw;
+    private long mapActionTick;
+    private boolean mapDepositAttempted;
     /** 模块自增 tick 计数 */
     private long tickCounter;
     /** 当前容器菜单打开时的 tick, -1 表示未跟踪 */
@@ -312,7 +318,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.restartDelay = this.intSetting("重启延时(秒)", "出错重启的延时(秒)", 2, 1, 200);
         this.turning = this.bool("转向", "打印和寻路时调整视角", false);
         this.randomView = this.bool("随机视角", "启用随机视角抖动", false);
-        this.toggleKey = this.intSetting("快捷键", "切换制图师的 GLFW 按键代码", GLFW.GLFW_KEY_RIGHT_CONTROL, 0, 512);
+        this.toggleKey = this.intSetting("快捷键", "切换制图师的按键", InputConstants.KEY_RCONTROL, 0, 512);
         this.configKey = this.intSetting("配置页快捷键", "打开配置界面的按键, 无表示未绑定", 0, 0, 512);
         this.printerRange = this.intSetting("打印·放置范围(格)", "打印机搜索放置位置的范围", 4, 1, 128);
         this.printerCount = this.intSetting("打印·数量(每tick)", "打印机每tick放置的数量", 5, 1, 16);
@@ -337,6 +343,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.register(State.SUPPLY, this::onSupply);
         this.register(State.DRAW, this::onDraw);
         this.register(State.LOCK, this::onLock);
+        this.register(State.LOCK_VERIFY, this::onLockVerify);
         this.register(State.PUT, this::onPut);
         this.register(State.PUT_VERIFY, this::onPutVerify);
         this.register(State.SORT, this::onSort);
@@ -355,11 +362,16 @@ public class CartographerModule extends Module implements AbstractGameEventListe
 
     @Override
     public void onActivate() {
+        if (mc.player == null || mc.level == null || mc.gameMode == null) {
+            this.enabled = false;
+            Chat.warning("请先进入世界再启动制图师");
+            return;
+        }
         Chat.info("制图师已开启");
-        if (this.rows.isEmpty()) {
+        if (this.initializedLevel != mc.level) {
             Chat.warning("启动前没有初始化, 自动初始化");
-            this.init(true);
-            if (this.rows.isEmpty()) {
+            this.init();
+            if (this.initializedLevel != mc.level) {
                 Chat.warning("自动初始化失败");
                 this.toggle();
                 return;
@@ -410,6 +422,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         }
         this.printer.deactivate();
         BlockActions.stopBreaking();
+        this.removeCurrentPlacement();
         this.resetRunState();
         Rotations.setEnabled(false);
     }
@@ -419,11 +432,20 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         return this.state == State.WALKING;
     }
 
+    public void checkWorld() {
+        if (this.initializedLevel == null || this.initializedLevel == mc.level) return;
+        if (this.enabled) this.toggle();
+        this.clearPlatform();
+        this.currentQueueFile = null;
+        this.stableCandidate = null;
+        this.stableTicks = 0;
+        this.scanCooldown = 0;
+    }
+
     @Override
     public void onTick() {
         this.tickCounter++;
         if (this.scanCooldown > 0) this.scanCooldown--;
-        this.scanQueue();
         // Keep Baritone's globals aligned while active, including changes made in the screen.
         baritoneSettings.antiCheatCompatibility.value = true;
         baritoneSettings.randomLooking.value = this.randomView.get() ? this.randomLooking.get() : 0.0;
@@ -441,32 +463,10 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         // 非寻路状态不得残留任何真实视角目标 (放置/破坏一律走 PlaceUtils 静默旋转)
         if (this.state != State.WALKING) Rotations.clearTarget();
         // 任何界面打开时: 松开对齐移动键, 打印机停手 (状态机照常跑, 开容器/命名必须点界面)
-        if (mc.gui.screen() != null) {
+        if (GameScreens.current(mc) != null) {
             this.releaseAlignmentKeys();
         }
-        // 寻路兜底 (独立版保底出口): 正常到达/取消由 onPathEvent(CANCELED) 恢复;
-        // 这里兜底事件丢失或寻路失败, 保证 WALKING 绝不无限卡死
-        if (this.state == State.WALKING) {
-            this.walkingTicks++;
-            if (this.pendingState != null && this.lastGoal != null) {
-                BlockPos feet = mc.player.blockPosition();
-                if (Math.abs(feet.getX() - this.lastGoal.getX()) <= this.lastGoalRange
-                        && Math.abs(feet.getZ() - this.lastGoal.getZ()) <= this.lastGoalRange) {
-                    this.state = this.pendingState;
-                    this.pendingState = null;
-                    this.walkingTicks = 0;
-                }
-            }
-            if (this.state == State.WALKING && this.walkingTicks >= 100) {
-                this.walkingTicks = 0;
-                if (this.lastGoal != null) {
-                    Chat.warning("寻路停滞, 重新寻路");
-                    goalProcess.setGoalAndPath(new GoalNear(this.lastGoal, this.lastGoalRange));
-                }
-            }
-        } else {
-            this.walkingTicks = 0;
-        }
+        if (this.state == State.WALKING) this.tickWalking();
         if (this.tickDelay()) {
             Runnable handler = this.handlers.get(this.state);
             if (handler == null) {
@@ -486,15 +486,38 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         }
         // 打印机独立于状态机运行 (Lotus aj.onTickPost), 且在状态机之后 (原版 TickEvent.Pre -> Post 顺序),
         // 状态机被延迟跳过时打印机照常运行; 界面打开时停手 (26.3 服务器上界面交互期间放方块会与移动包冲突)
-        if (mc.gui.screen() == null) this.printer.tick();
+        if (GameScreens.current(mc) == null) this.printer.tick();
     }
 
     @Override
     public void onPathEvent(PathEvent event) {
-        if (event == PathEvent.CANCELED && this.pendingState != null) {
-            this.state = this.pendingState;
-            this.pendingState = null;
+        if (this.enabled && this.state == State.WALKING && event == PathEvent.AT_GOAL) this.completeWalking();
+    }
+
+    private void tickWalking() {
+        if (this.completeWalking()) return;
+        BlockPos feet = mc.player.blockPosition();
+        if (!feet.equals(this.walkingPosition)) {
+            this.walkingPosition = feet;
+            this.walkingTicks = 0;
+        } else if (++this.walkingTicks >= 100) {
+            this.walkingTicks = 0;
+            Chat.warning("寻路停滞, 重新寻路");
+            goalProcess.setGoalAndPath(this.walkingGoal);
         }
+    }
+
+    private boolean completeWalking() {
+        if (mc.player == null || this.initializedLevel != mc.level || this.walkingGoal == null
+                || this.pendingState == null) return false;
+        BlockPos feet = mc.player.blockPosition();
+        if (!this.walkingGoal.isInGoal(feet.getX(), feet.getY(), feet.getZ())) return false;
+        this.state = this.pendingState;
+        this.pendingState = null;
+        this.walkingGoal = null;
+        this.walkingPosition = null;
+        this.walkingTicks = 0;
+        return true;
     }
 
     // ==================================================================
@@ -557,10 +580,11 @@ public class CartographerModule extends Module implements AbstractGameEventListe
 
     private void startPath(BlockPos pos, int range) {
         this.releaseAlignmentKeys();   // 换目标前不得残留对齐移动键, 否则会和寻路按键打架
-        this.lastGoal = new BlockPos(pos);
-        this.lastGoalRange = range;
-        goalProcess.setGoalAndPath(new GoalNear(pos, range));
         this.state = State.WALKING;
+        this.walkingGoal = new GoalNear(pos, range);
+        this.walkingPosition = mc.player.blockPosition();
+        this.walkingTicks = 0;
+        goalProcess.setGoalAndPath(this.walkingGoal);
     }
 
     // ---- 重启调度 (Lotus aj.d/A/B) ----
@@ -691,7 +715,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             }
             this.openSent = true;
             this.lastOpenTime = now;
-            this.lastOpenPos = new BlockPos(pos);
+            this.lastOpenPos = pos.immutable();
         }
         this.k();
     }
@@ -715,14 +739,13 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     /** 轮转扫描当前容器窗口槽位 (Lotus u_0.b(Predicate)) */
     private ItemStack scanContainer(Predicate<ItemStack> predicate) {
         AbstractContainerMenu menu = mc.player.containerMenu;
-        int end = this.containerSlotCount() - 1;
-        int start = this.containerCursor;
-        do {
-            this.containerCursor = this.containerCursor >= end ? 0 : ++this.containerCursor;
+        int slots = this.containerSlotCount();
+        for (int visited = 0; visited < slots; visited++) {
+            this.containerCursor = (this.containerCursor + 1) % slots;
             ItemStack stack = menu.getSlot(this.containerCursor).getItem();
             if (stack.isEmpty() || !predicate.test(stack)) continue;
             return stack;
-        } while (this.containerCursor != start);
+        }
         return ItemStack.EMPTY;
     }
 
@@ -802,17 +825,19 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     /** LOAD_SCHEMATIC: load the oldest stable direct child of schematics/momomap. */
     private void loadSchematic() {
         if (this.currentQueueFile == null || !Files.isRegularFile(this.currentQueueFile)) {
+            this.currentQueueFile = null;
             this.scanQueue();
             if (this.currentQueueFile == null) return;
         }
         Path path = this.currentQueueFile;
-        LitematicaSchematic schematic = SchematicHolder.getInstance().getOrLoad(path);
+        // A new download may reuse an archived job's name. Avoid the global path-keyed cache.
+        String fileName = path.getFileName().toString();
+        LitematicaSchematic schematic = LitematicaSchematic.createFromFile(path.getParent(), fileName);
         if (schematic == null) {
             Chat.warning("投影文件加载失败, 已跳过: %s", path.getFileName());
             this.skipCurrentFile(path);
             return;
         }
-        String fileName = path.getFileName().toString();
         String base = fileName.substring(0, fileName.length() - ".litematic".length());
         this.currentMapBaseName = base;
         this.mapName = base;
@@ -829,20 +854,10 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.stableCandidate = null;
         this.stableTicks = 0;
         this.scanCooldown = 0;
-        this.skippedFiles.add(path);
         try {
-            Path failedDir = MOMOMAP_DIR.resolve("failed");
-            Files.createDirectories(failedDir);
-            Path target = failedDir.resolve(path.getFileName());
-            if (!Files.exists(target)) {
-                try {
-                    Files.move(path, target, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicFailure) {
-                    Files.move(path, target);
-                }
-            }
+            SchematicQueue.archive(path.getParent(), path, "failed");
         } catch (IOException moveFailure) {
-            // 移动失败: 文件留在队列目录, 靠 skippedFiles 内存跳过
+            if (Files.exists(path)) this.skippedFiles.add(path);
         }
     }
 
@@ -866,7 +881,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
      */
     private boolean alignToBlockCenter(BlockPos pos) {
         // 界面开着时绝不按移动键 (会把界面交互搞乱)
-        if (mc.gui.screen() != null) {
+        if (GameScreens.current(mc) != null) {
             this.releaseAlignmentKeys();
             return false;
         }
@@ -1112,10 +1127,12 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             }
             if (item == Items.EXPERIENCE_BOTTLE) hasXP = true;
         }
-        boolean needAnvil = !hasAnvil && !this.anvilPlaced();
-        boolean needXP = !hasXP && mc.player.experienceLevel < 1;
-        if (hasMap && hasGlass && !needAnvil && !needXP) {
-            this.delayedTransition(State.DRAW);
+        boolean needMap = this.supplyReturn == State.DRAW && this.taskMapId == null && !hasMap;
+        boolean needGlass = this.supplyReturn != State.NAME && !hasGlass;
+        boolean needAnvil = this.autoName.get() && !hasAnvil && !this.anvilPlaced();
+        boolean needXP = this.autoName.get() && !hasXP && mc.player.experienceLevel < 1;
+        if (!needMap && !needGlass && !needAnvil && !needXP) {
+            this.delayedTransition(this.supplyReturn);
             return;
         }
         BlockPos stand = this.raiseToPlayerY(this.supplyChest);
@@ -1124,8 +1141,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             this.pathTo(stand, 1, State.SUPPLY);
             return;
         }
-        boolean needMap = !hasMap;
-        boolean needGlass = !hasGlass;
         Direction side = stand != this.supplyChest ? Direction.UP : null;
         this.openContainer(this.supplyChest, side, menu -> {
             ItemStack stack = this.scanContainer(item -> {
@@ -1174,13 +1189,23 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         });
     }
 
-    /** DRAW (原版 F): 在地图中心绘制空地图; 已有成品地图则转 LOCK */
+    /** 在地图中心绘制空地图，等服务器同步本次新生成的地图。 */
     private void onDraw() {
-        ItemStack filled = this.scanInventory(stack -> stack.getItem() == Items.FILLED_MAP);
-        if (!filled.isEmpty()) {
-            Chat.warning("地图绘制完成");
-            this.state = State.LOCK;
-            return;
+        if (this.mapsBeforeAction != null) {
+            int emptyMaps = this.countInventory(stack -> stack.is(Items.MAP));
+            if (emptyMaps < this.emptyMapsBeforeDraw || mc.player.hasInfiniteMaterials()) {
+                this.taskMapId = this.findNewMap();
+                if (this.taskMapId != null) {
+                    this.mapsBeforeAction = null;
+                    Chat.info("地图绘制完成");
+                    this.state = State.LOCK;
+                } else {
+                    this.waitForTaskMap("等待服务器同步新绘制的地图");
+                }
+                return;
+            }
+            if (this.tickCounter - this.mapActionTick < 100) return;
+            this.mapsBeforeAction = null;
         }
         if (!(mc.player.containerMenu instanceof InventoryMenu)) {
             this.delayedTransition(State.DRAW);
@@ -1204,7 +1229,9 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             return;
         }
         Chat.warning("绘制地图, 并等待加载...");
-        this.mapLocked = false;
+        this.mapsBeforeAction = this.inventoryMapIds();
+        this.emptyMapsBeforeDraw = this.countInventory(stack -> stack.is(Items.MAP));
+        this.mapActionTick = this.tickCounter;
         mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
         this.d(this.pauseTicks.get());
     }
@@ -1230,44 +1257,70 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             }
             this.k();
         } else if (mc.player.containerMenu instanceof CartographyTableMenu menu) {
-            if (menu.getSlot(0).getItem().isEmpty()) {
-                ItemStack filled = this.scanInventory(stack -> stack.getItem() == Items.FILLED_MAP);
+            ItemStack input = menu.getSlot(0).getItem();
+            if (input.isEmpty()) {
+                ItemStack filled = this.scanInventory(this::isTaskMap);
                 if (filled.isEmpty()) {
-                    Chat.warning("身上没有已绘制的地图, 重新绘制");
-                    this.supplyReturn = State.DRAW;
-                    this.delayedTransition(State.SUPPLY);
-                    return;
-                }
-                if (this.mapLocked) {
-                    Chat.info("已锁定, 不需要锁定");
-                    this.delayedTransition(State.NAME);
+                    Chat.warning("背包中找不到本次绘制的地图, 请将它放回背包");
+                    this.restart(State.LOCK, 10);
                     return;
                 }
                 InvUtils.shiftClickInv(this.invScanSlot());
+            } else if (!this.isTaskMap(input)) {
+                Chat.warning("制图台内有其他地图, 请先清空制图台");
+                this.restart(State.LOCK, 10);
+                return;
             } else if (menu.getSlot(1).getItem().isEmpty()) {
                 ItemStack glass = this.scanInventory(stack -> stack.getItem() == Items.GLASS_PANE);
                 if (glass.isEmpty()) {
                     Chat.warning("身上没有玻璃板, 去补给");
-                    this.supplyReturn = State.DRAW;
+                    this.supplyReturn = State.LOCK;
                     this.delayedTransition(State.SUPPLY);
                     return;
                 }
                 InvUtils.shiftClickInv(this.invScanSlot());
-            } else if (!menu.getSlot(2).getItem().isEmpty()) {
+            } else if (!menu.getSlot(1).getItem().is(Items.GLASS_PANE)) {
+                Chat.warning("制图台中有其他材料, 请先清空制图台");
+                this.restart(State.LOCK, 10);
+                return;
+            } else if (this.isTaskMap(menu.getSlot(2).getItem())
+                    && menu.getSlot(2).getItem().get(DataComponents.MAP_POST_PROCESSING) == MapPostProcessing.LOCK) {
                 Chat.info("锁定地图");
+                this.mapsBeforeAction = this.inventoryMapIds();
+                this.mapsBeforeAction.add(this.taskMapId);
+                this.mapActionTick = this.tickCounter;
                 InvUtils.shiftClick(2);
-                this.mapLocked = true;
-                this.delayedTransition(this.autoName.get() ? State.NAME : State.PUT);
+                this.delayedTransition(State.LOCK_VERIFY);
             }
             this.k();
         }
     }
 
+    private void onLockVerify() {
+        MapId lockedMap = this.findNewMap();
+        if (lockedMap != null) {
+            this.taskMapId = lockedMap;
+            this.mapsBeforeAction = null;
+            this.mapLocked = true;
+            this.state = this.autoName.get() ? State.NAME : State.PUT;
+        } else if (this.tickCounter - this.mapActionTick >= 100 && !this.scanInventory(this::isTaskMap).isEmpty()) {
+            this.mapsBeforeAction = null;
+            this.state = State.LOCK;
+        } else {
+            this.waitForTaskMap("等待服务器同步锁定后的地图");
+        }
+    }
+
     /** PUT (原版 C): 放入成品地图; 没有成品时关箱等 5 秒复检, 确认没有才收尾加载下一张 */
     private void onPut() {
-        ItemStack filled = this.scanInventory(stack -> stack.getItem() == Items.FILLED_MAP);
+        ItemStack filled = this.scanInventory(this::isTaskMap);
         if (filled.isEmpty()) {
-            this.verifyPut();
+            if (this.mapDepositAttempted) {
+                this.verifyPut();
+            } else {
+                Chat.warning("背包中找不到本次成品地图, 请将它放回背包");
+                this.restart(State.PUT, 10);
+            }
             return;
         }
         // 不能用客户端 MapItemSavedData 判断锁定: 地图锁定后不再被手持, 客户端副本的 locked
@@ -1295,7 +1348,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         }
         // 简单重试: 背包里还有成品地图就再放一次;
         // 点击后背包数量没变说明服务器没处理到 (卡顿/箱子未同步), 按倍增间隔重试
-        int count = countFilledMapsInInventory();
+        int count = this.countInventory(this::isTaskMap);
         if (this.lastPutCount >= 0 && count == this.lastPutCount && count > 0) {
             this.putRetryTicks = doubledDelay(this.putRetryTicks, Math.max(1, this.actionDelay.get()));
             this.containerDwellTicks = doubledDelay(this.containerDwellTicks, DWELL_BASE_TICKS);
@@ -1330,9 +1383,10 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             this.containerDwellTicks = 0;
             this.putFullWaits = 0;
         }
-        this.lastPutCount = count;
         this.openContainer(this.outputChest, menu -> {
             Chat.info("放入成品地图");
+            this.lastPutCount = count;
+            this.mapDepositAttempted = true;
             InvUtils.shiftClickInv(this.invScanSlot());
             this.d(this.putRetryTicks > 0 ? this.putRetryTicks : this.actionDelay.get());
         });
@@ -1352,7 +1406,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
 
     /** PUT_VERIFY: 关箱等待 5 秒后复检背包, 仍有成品地图则回 PUT 继续放, 确认没有才收尾 */
     private void onPutVerify() {
-        ItemStack filled = this.scanInventory(stack -> stack.getItem() == Items.FILLED_MAP);
+        ItemStack filled = this.scanInventory(this::isTaskMap);
         if (!filled.isEmpty()) {
             Chat.warning("复检发现背包仍有地图画, 继续放入");
             this.state = State.PUT;
@@ -1373,13 +1427,8 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.currentPlacement = null;
         if (this.currentQueueFile != null) {
             try {
-                Path complete = MOMOMAP_DIR.resolve("complete");
-                Files.createDirectories(complete);
-                Path target = complete.resolve(this.currentQueueFile.getFileName());
-                try {
-                    Files.move(this.currentQueueFile, target, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException atomicFailure) {
-                    Files.move(this.currentQueueFile, target);
+                if (Files.exists(this.currentQueueFile)) {
+                    SchematicQueue.archive(this.currentQueueFile.getParent(), this.currentQueueFile, "complete");
                 }
                 this.currentQueueFile = null;
                 this.currentMapBaseName = null;
@@ -1397,10 +1446,45 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.d(this.pauseTicks.get());
     }
 
-    private int countFilledMapsInInventory() {
+    private int countInventory(Predicate<ItemStack> matches) {
+        Inventory inventory = mc.player.getInventory();
         int count = 0;
-        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) if (mc.player.getInventory().getItem(i).getItem() == Items.FILLED_MAP) count++;
+        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (matches.test(stack)) count += stack.getCount();
+        }
         return count;
+    }
+
+    private boolean isTaskMap(ItemStack stack) {
+        return this.taskMapId != null && stack.is(Items.FILLED_MAP)
+                && this.taskMapId.equals(stack.get(DataComponents.MAP_ID));
+    }
+
+    private Set<MapId> inventoryMapIds() {
+        Set<MapId> ids = new HashSet<>();
+        Inventory inventory = mc.player.getInventory();
+        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) {
+            MapId id = inventory.getItem(i).get(DataComponents.MAP_ID);
+            if (id != null) ids.add(id);
+        }
+        MapId offhandId = mc.player.getOffhandItem().get(DataComponents.MAP_ID);
+        if (offhandId != null) ids.add(offhandId);
+        return ids;
+    }
+
+    private MapId findNewMap() {
+        Set<MapId> ids = this.inventoryMapIds();
+        ids.removeAll(this.mapsBeforeAction);
+        return ids.size() == 1 ? ids.iterator().next() : null;
+    }
+
+    private void waitForTaskMap(String message) {
+        if (this.tickCounter - this.mapActionTick >= 100) {
+            Chat.warning(message);
+            this.mapActionTick = this.tickCounter;
+        }
+        this.d(10);
     }
 
     /** 当前打开的输出箱是否已满 (所有容器自身槽位都有物品) */
@@ -1415,12 +1499,11 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     /**
      * SORT (原版 O): 原版由快捷物品操作模块整理背包, 独立版改为合并同物品的未满叠。
      * 每次点击合并一组腾出空槽, 合并到底后回 TAKE_ITEM (原版 c(au_0.t));
-     * 仍然全满则丢数量最少且可再补给的物品 (地毯/空地图/玻璃板等补给箱都有, 打印消耗也会腾空间),
-     * 只剩成品地图时转 PUT 入库 —— 挂机模式任何情况都不停机。
+     * 仍然全满则只丢数量最少的地毯，其他物品留给玩家处理。
      */
     private void onSort() {
-        if (mc.gui.screen() != null) {
-            mc.gui.setScreen(null);
+        if (GameScreens.current(mc) != null) {
+            GameScreens.set(mc, null);
         }
         if (this.mergePartialStacks()) {
             this.k();
@@ -1433,18 +1516,16 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             return;
         }
         int smallest = this.smallestCarpetSlot();
-        if (smallest < 0) smallest = this.smallestDroppableSlot();
         if (smallest >= 0) {
-            Chat.warning("整理后背包仍满, 丢弃数量最少的物品腾出空位: %s",
+            Chat.warning("整理后背包仍满, 丢弃数量最少的地毯腾出空位: %s",
                     Names.get(mc.player.getInventory().getItem(smallest).getItem()));
             InvUtils.dropSlot(smallest);
             this.state = State.TAKE_ITEM;
             this.k();
             return;
         }
-        Chat.warning("背包被成品地图占满, 转去放入输出箱");
-        this.state = State.PUT;
-        this.k();
+        Chat.warning("背包没有可用于补货的空位, 请手动腾出空间");
+        this.restart(State.TAKE_ITEM, 10);
     }
 
     /**
@@ -1486,22 +1567,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         return bestSlot;
     }
 
-    /** 数量最少且可安全丢弃的槽位 (成品地图是产出绝不能丢, 其余物资都能从补给箱再取), 没有则 -1 */
-    private int smallestDroppableSlot() {
-        Inventory inventory = mc.player.getInventory();
-        int bestSlot = -1;
-        int bestCount = Integer.MAX_VALUE;
-        for (int i = 0; i < MAIN_INVENTORY_SIZE; i++) {
-            ItemStack stack = inventory.getItem(i);
-            if (stack.getItem() == Items.FILLED_MAP) continue;
-            if (stack.getCount() < bestCount) {
-                bestSlot = i;
-                bestCount = stack.getCount();
-            }
-        }
-        return bestSlot;
-    }
-
     /** 背包中指定物品的未满叠槽位 (shift 点击可并入), 没有则 -1 */
     private int findPartialInvSlot(Item item) {
         Inventory inventory = mc.player.getInventory();
@@ -1515,25 +1580,30 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     /** NAME (原版 USE/au_0.I, handler E): 铁砧命名成品地图, 命名用投影文件名 */
     private void onName() {
         if (!this.autoName.get()) {
-            this.onPut();
+            this.delayedTransition(State.PUT);
             return;
         }
         if (mc.player.containerMenu instanceof AnvilMenu anvilMenu) {
-            if (anvilMenu.getSlot(0).getItem().isEmpty()) {
+            ItemStack input = anvilMenu.getSlot(0).getItem();
+            if (input.isEmpty()) {
                 ItemStack current = this.scanInventory(this::isMapToName);
                 if (current.isEmpty()) {
                     this.delayedTransition(State.PUT);
                     return;
                 }
                 InvUtils.shiftClickInv(this.invScanSlot());
+            } else if (!this.isTaskMap(input)) {
+                Chat.warning("铁砧内有其他物品, 请先清空铁砧");
+                this.restart(State.NAME, 10);
+                return;
             } else {
                 ItemStack result = anvilMenu.getSlot(2).getItem();
                 String name = displayName();
                 Component customName = result.getCustomName();
-                if (customName == null || !name.equals(customName.getString())) {
+                if (!this.isTaskMap(result) || customName == null || !name.equals(customName.getString())) {
                     Chat.info("命名地图: %s", name);
                     anvilMenu.setItemName(name);
-                    if (mc.gui.screen() instanceof AnvilScreen anvilScreen) {
+                    if (GameScreens.current(mc) instanceof AnvilScreen anvilScreen) {
                         EditBox box = getAnvilNameBox(anvilScreen);
                         if (box != null) {
                             box.setValue(name);
@@ -1555,7 +1625,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             FindItemResult xp = InvUtils.find(stack -> stack.getItem() == Items.EXPERIENCE_BOTTLE);
             if (!xp.found()) {
                 Chat.info("缺少XP, 前往补给");
-                this.supplyReturn = State.DRAW;
+                this.supplyReturn = State.NAME;
                 this.state = State.SUPPLY;
                 return;
             }
@@ -1575,7 +1645,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             FindItemResult anvil = InvUtils.find(Items.ANVIL);
             if (!anvil.found()) {
                 Chat.info("铁砧损坏且背包没有铁砧, 前往补给");
-                this.supplyReturn = State.DRAW;
+                this.supplyReturn = State.NAME;
                 this.state = State.SUPPLY;
                 return;
             }
@@ -1598,7 +1668,7 @@ public class CartographerModule extends Module implements AbstractGameEventListe
 
     /** 原版 E 的谓词 a(ItemStack): 待命名的成品地图 (未命名或名字 != 投影名) */
     private boolean isMapToName(ItemStack stack) {
-        if (stack.getItem() != Items.FILLED_MAP) return false;
+        if (!this.isTaskMap(stack)) return false;
         Component customName = stack.getCustomName();
         return customName == null || !displayName().equals(customName.getString());
     }
@@ -1761,11 +1831,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     // ==================================================================
 
     private void startPrinter() {
-        this.printer.setSupplier(() -> {
-            if (this.anchor == null) return Collections.emptyList();
-            if (mc.player.position().distanceTo(Vec3.atCenterOf(this.anchor)) > 10.0) return Collections.emptyList();
-            return this.placementPositions(this.anchor);   // d(O)
-        });
         this.printer.activate();
     }
 
@@ -1863,75 +1928,59 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         return Items.AIR;
     }
 
-    /**
-     * 打印机供应商: 锚点附近的待放置位置 (Lotus w_0.c(BlockPos), 行 1000-1013)。
-     * x 偏移限定 ±range (偶数行 -range..+range, 奇数行 +range..-range),
-     * z 用蛇形顺序 (a(BlockPos,int,int,List)); 覆盖与 crossSection 的巡检一致且都在玩家可及范围内。
-     */
-    private List<BlockPos> placementPositions(BlockPos anchor) {
+    /** 玩家可及范围与当前锚点及地图边界的交集。 */
+    List<BlockPos> printPositions(Vec3 eye, double reach) {
+        if (this.anchor == null || this.mapOrigin == null || this.initializedLevel != mc.level) return List.of();
         int range = this.printRange.get();
+        int y = this.anchor.getY();
+        int minX = Math.max(this.mapOrigin.getX(), Math.max(this.anchor.getX() - range, (int) Math.ceil(eye.x - reach - 0.5)));
+        int maxX = Math.min(this.mapOrigin.getX() + MAP_SIZE - 1, Math.min(this.anchor.getX() + range, (int) Math.floor(eye.x + reach - 0.5)));
+        int minZ = Math.max(this.mapOrigin.getZ(), Math.max(this.anchor.getZ() - range, (int) Math.ceil(eye.z - reach - 0.5)));
+        int maxZ = Math.min(this.mapOrigin.getZ() + MAP_SIZE - 1, Math.min(this.anchor.getZ() + range, (int) Math.floor(eye.z + reach - 0.5)));
+        if (minX > maxX || minZ > maxZ || Math.abs(y + 0.5 - eye.y) > reach) return List.of();
         ArrayList<BlockPos> result = new ArrayList<>();
-        if (this.rowIndex % 2 == 0) {
-            for (int dx = -range; dx <= range; dx++) {
-                this.collectZigZag(anchor, range, dx, result);
-            }
-        } else {
-            for (int dx = range; dx >= -range; dx--) {
-                this.collectZigZag(anchor, range, dx, result);
+        boolean reverse = this.rowIndex % 2 != 0;
+        int centerZ = this.anchor.getZ();
+        int firstOffset = Math.max(1, Math.max(minZ - centerZ, centerZ - maxZ));
+        int lastOffset = Math.max(centerZ - minZ, maxZ - centerZ);
+        for (int xIndex = 0; xIndex <= maxX - minX; xIndex++) {
+            int x = reverse ? maxX - xIndex : minX + xIndex;
+            if (centerZ >= minZ && centerZ <= maxZ) result.add(new BlockPos(x, y, centerZ));
+            for (int distance = firstOffset; distance <= lastOffset; distance++) {
+                int left = centerZ - distance;
+                int right = centerZ + distance;
+                if (left >= minZ && left <= maxZ) result.add(new BlockPos(x, y, left));
+                if (right >= minZ && right <= maxZ) result.add(new BlockPos(x, y, right));
             }
         }
         return result;
-    }
-
-    /** 蛇形 z 扫描 (Lotus s_0.a(BlockPos,int,int,List)) */
-    private void collectZigZag(BlockPos anchor, int range, int dx, List<BlockPos> result) {
-        int[] zOffsets = new int[range * 2 + 1];
-        int index = 1;
-        int value = 1;
-        while (value <= range) {
-            zOffsets[index] = -value;
-            index++;
-            zOffsets[index] = value;
-            value++;
-            index++;
-        }
-        for (int dz : zOffsets) {
-            BlockPos pos = anchor.offset(dx, 0, dz);
-            BlockState schematicState = this.schematicWorld.getBlockState(pos);
-            if (schematicState.isAir()) continue;
-            BlockState realState = mc.level.getBlockState(pos);
-            if (schematicState.getBlock().asItem() == realState.getBlock().asItem()) continue;
-            if (!realState.isAir() && realState.getBlock() != Blocks.WATER) continue;
-            result.add(pos);
-        }
     }
 
     /** 锚点周围的横截面 (Lotus w_0.a(BlockPos), 行 978-998: NEXT 巡检用宽 x 范围) */
     private List<BlockPos> crossSection(BlockPos anchor) {
         int range = this.printRange.get();
         int band = range * 2 + 1;
-        ArrayList<BlockPos> result = new ArrayList<>((range + band + 1) * band);
+        ArrayList<BlockPos> result = new ArrayList<>();
+        int minZ = Math.max(-range, this.mapOrigin.getZ() - anchor.getZ());
+        int maxZ = Math.min(range, this.mapOrigin.getZ() + MAP_SIZE - 1 - anchor.getZ());
         if (this.rowIndex % 2 == 0) {
             int from = Math.max(-range - band, this.mapOrigin.getX() - anchor.getX());
-            for (int dx = from; dx <= 1; dx++) {
-                for (int dz = -range; dz <= range; dz++) {
+            int end = Math.min(1, this.mapOrigin.getX() + MAP_SIZE - 1 - anchor.getX());
+            for (int dx = from; dx <= end; dx++) {
+                for (int dz = minZ; dz <= maxZ; dz++) {
                     result.add(anchor.offset(dx, 0, dz));
                 }
             }
         } else {
             int from = Math.min(range + band, this.mapOrigin.getX() + MAP_SIZE - 1 - anchor.getX());
-            for (int dx = from; dx >= -1; dx--) {
-                for (int dz = -range; dz <= range; dz++) {
+            int end = Math.max(-1, this.mapOrigin.getX() - anchor.getX());
+            for (int dx = from; dx >= end; dx--) {
+                for (int dz = minZ; dz <= maxZ; dz++) {
                     result.add(anchor.offset(dx, 0, dz));
                 }
             }
         }
         return result;
-    }
-
-    /** 锚点附近是否全部放置完毕 (Lotus s_0.a(BlockPos)) */
-    private boolean allPlaced(BlockPos anchor) {
-        return this.placementPositions(anchor).isEmpty();
     }
 
     // ==================================================================
@@ -1939,16 +1988,18 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     // ==================================================================
 
     private void onInitSettingChanged() {
-        this.init(this.initSetting.get());
+        if (!this.initSetting.get()) return;
+        this.initSetting.set(false);
+        if (this.enabled) this.toggle();
+        this.init();
     }
 
-    private void init(boolean enabled) {
-        if (!enabled) return;
-        this.initSetting.set(false);
+    private void init() {
         if (mc.player == null || mc.level == null) {
             Chat.warning("玩家或世界未加载");
             return;
         }
+        this.clearPlatform();
         this.resetRunState();   // T()
         BlockPos playerPos = mc.player.blockPosition();
         int originX = Math.floorDiv(playerPos.getX() + 64, MAP_SIZE) * MAP_SIZE - 64;
@@ -1959,9 +2010,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
                 playerPos.getX() + 128.0, playerPos.getY() + 4.0, playerPos.getZ() + 128.0);
         List<ItemFrame> frames = mc.level.getEntities(EntityTypeTest.forClass(ItemFrame.class), box,
                 frame -> !frame.getItem().isEmpty());
-        this.supplyPoints.clear();
-        this.supplyChest = null;
-        this.outputChest = null;
         for (ItemFrame frame : frames) {
             BlockPos framePos = frame.getPos();
             if (framePos == null) continue;
@@ -2007,7 +2055,6 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             return;
         }
         // 行规划 (Lotus w_0 a(Boolean) 行 918-957: do-while + break block19 跳过末尾补行)
-        this.rows.clear();
         int range = this.printRange.get();
         int step = 2;
         int band = range * 2 + 1;
@@ -2052,7 +2099,21 @@ public class CartographerModule extends Module implements AbstractGameEventListe
             this.rows.add(last);
         }
         int total = this.supplyPoints.values().stream().mapToInt(List::size).sum();
+        this.initializedLevel = mc.level;
         Chat.warning("初始化成功, 共[%s]个补给点, 共需打印[%s]行", total, this.rows.size() + 1);
+    }
+
+    private void clearPlatform() {
+        this.initializedLevel = null;
+        this.rows.clear();
+        this.supplyPoints.clear();
+        this.mapOrigin = null;
+        this.mapCenter = null;
+        this.supplyChest = null;
+        this.outputChest = null;
+        this.cartographyTable = null;
+        this.anvilPos = null;
+        this.schematicWorld = null;
     }
 
     /** 找制图台 (Lotus N) */
@@ -2089,60 +2150,42 @@ public class CartographerModule extends Module implements AbstractGameEventListe
     // ==================================================================
 
     private void removeCurrentPlacement() {
-        SchematicPlacement selected = this.currentPlacement != null ? this.currentPlacement : placementManager.getSelectedSchematicPlacement();
-        if (selected != null && selected.isEnabled()) {
-            Chat.info("移除投影: %s", selected.getName());
-            selected.setEnabled(false);
-            placementManager.removeSchematicPlacement(selected);
-        }
+        if (this.currentPlacement == null) return;
+        Chat.info("移除投影: %s", this.currentPlacement.getName());
+        this.currentPlacement.setEnabled(false);
+        placementManager.removeSchematicPlacement(this.currentPlacement);
+        this.currentPlacement = null;
     }
 
-    /** Scan momomap at a throttled cadence; only stable direct regular files enter the queue. */
+    /** 扫描队列根目录，等待文件大小和修改时间稳定后再加载。 */
     private void scanQueue() {
         if (this.scanCooldown > 0 || this.currentQueueFile != null) return;
         this.scanCooldown = 30;
-        if (!Files.isDirectory(MOMOMAP_DIR)) {
-            try { Files.createDirectories(MOMOMAP_DIR); } catch (IOException ignored) { }
-            return;
-        }
-        List<Path> candidates;
-        try (var stream = Files.list(MOMOMAP_DIR)) {
-            candidates = stream.filter(Files::isRegularFile)
-                    .filter(path -> !this.skippedFiles.contains(path))
-                    .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".litematic"))
-                    .sorted((a, b) -> {
-                        try {
-                            BasicFileAttributes aa = Files.readAttributes(a, BasicFileAttributes.class);
-                            BasicFileAttributes bb = Files.readAttributes(b, BasicFileAttributes.class);
-                            int c = aa.creationTime().compareTo(bb.creationTime());
-                            if (c == 0) c = aa.lastModifiedTime().compareTo(bb.lastModifiedTime());
-                            if (c == 0) c = a.getFileName().toString().compareToIgnoreCase(b.getFileName().toString());
-                            return c;
-                        } catch (IOException e) { return a.getFileName().toString().compareToIgnoreCase(b.getFileName().toString()); }
-                    }).toList();
-        } catch (IOException ignored) { return; }
-        if (candidates.isEmpty()) {
-            this.stableCandidate = null;
-            this.stableTicks = 0;
-            return;
-        }
-        Path candidate = candidates.getFirst();
         try {
-            long size = Files.size(candidate);
-            long modified = Files.getLastModifiedTime(candidate).toMillis();
-            if (!candidate.equals(this.stableCandidate) || size != this.stableSize || modified != this.stableModified) {
-                this.stableCandidate = candidate;
-                this.stableSize = size;
+            Path queue = Files.createDirectories(SchematicQueue.directory());
+            SchematicQueue.Candidate candidate = SchematicQueue.oldest(queue, this.skippedFiles);
+            if (candidate == null) {
+                this.stableCandidate = null;
+                this.stableTicks = 0;
+                return;
+            }
+            long modified = candidate.modified().toMillis();
+            if (!candidate.path().equals(this.stableCandidate) || candidate.size() != this.stableSize
+                    || modified != this.stableModified) {
+                this.stableCandidate = candidate.path();
+                this.stableSize = candidate.size();
                 this.stableModified = modified;
                 this.stableTicks = 1;
                 return;
             }
             if (++this.stableTicks < 2) return;
-            this.currentQueueFile = candidate;
+            this.currentQueueFile = candidate.path();
             this.stableCandidate = null;
             this.stableTicks = 0;
-            if (this.state == State.LOAD_SCHEMATIC || this.state == State.NONE) this.state = State.LOAD_SCHEMATIC;
-        } catch (IOException ignored) { }
+        } catch (IOException failure) {
+            Chat.warning("无法扫描投影队列: %s", failure.getMessage());
+            this.scanCooldown = 100;
+        }
     }
 
     // ==================================================================
@@ -2159,6 +2202,9 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.anchor = null;
         this.outputFailCount = 0;
         this.mapLocked = false;
+        this.taskMapId = null;
+        this.mapsBeforeAction = null;
+        this.mapDepositAttempted = false;
         this.lastPutCount = -1;
         this.putRetryTicks = 0;
         this.putFullWaits = 0;
@@ -2172,7 +2218,11 @@ public class CartographerModule extends Module implements AbstractGameEventListe
         this.nextStuckTicks = 0;
         this.printStuckSinceTick = -1L;
         this.walkingTicks = 0;
-        this.lastGoal = null;
+        this.walkingGoal = null;
+        this.walkingPosition = null;
+        this.openSent = false;
+        this.lastOpenPos = null;
+        this.containerCursor = 0;
     }
 
     /** 当前服务器标识 (Lotus bl.b: 服务器名/世界名, 可用作文件路径) */

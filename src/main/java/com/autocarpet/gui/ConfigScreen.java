@@ -1,5 +1,7 @@
 package com.autocarpet.gui;
 
+import com.autocarpet.util.GameScreens;
+import com.mojang.blaze3d.platform.InputConstants;
 import com.autocarpet.AutoCarpet;
 import com.autocarpet.module.Module;
 import com.autocarpet.module.Setting;
@@ -33,7 +35,7 @@ public class ConfigScreen extends Screen {
 
     @Override
     protected void init() {
-        this.contentTop = 72;
+        this.contentTop = 52;
         this.contentBottom = this.height - 36;
         this.moduleToggle = Button.builder(Component.literal(status()), button -> {
             this.module.toggle();
@@ -41,9 +43,6 @@ public class ConfigScreen extends Screen {
             refreshSettingWidgets();
         }).bounds(this.width / 2 - 100, 28, 200, 20).build();
         this.addRenderableWidget(this.moduleToggle);
-        this.addRenderableWidget(Button.builder(Component.literal("图片生成投影"), button ->
-                        this.minecraft.gui.setScreen(new com.autocarpet.img.ImageToSchematicScreen(this)))
-                .bounds(this.width / 2 - 100, 50, 200, 20).build());
         refreshSettingWidgets();
         this.addRenderableWidget(Button.builder(Component.literal("关闭"), button -> this.onClose())
                 .bounds(this.width / 2 - 45, this.height - 27, 90, 20).build());
@@ -64,6 +63,7 @@ public class ConfigScreen extends Screen {
             if (setting instanceof Setting.Bool bool) {
                 Button button = Button.builder(Component.literal(setting.name + "  " + (bool.get() ? "开" : "关")), b -> {
                     bool.set(!bool.get());
+                    this.moduleToggle.setMessage(Component.literal(status()));
                     b.setMessage(Component.literal(setting.name + "  " + (bool.get() ? "开" : "关")));
                 }).bounds(this.width / 2 - 150, y, 300, 20).build();
                 addSetting(button, y);
@@ -118,14 +118,9 @@ public class ConfigScreen extends Screen {
         return 1;
     }
 
-    /** 按键值显示: 0 为无, 可打印键用 GLFW 键名, 其余用 MC 键名 (key.keyboard.xxx 的后缀) */
     private static String keyLabel(int code) {
         if (code == 0) return "无";
-        String name = org.lwjgl.glfw.GLFW.glfwGetKeyName(code, 0);
-        if (name != null && !name.isEmpty()) return name.toUpperCase(java.util.Locale.ROOT);
-        String full = com.mojang.blaze3d.platform.InputConstants.Type.KEYSYM.getOrCreate(code).getName();
-        if (full.startsWith("key.keyboard.")) full = full.substring("key.keyboard.".length());
-        return full.toUpperCase(java.util.Locale.ROOT);
+        return InputConstants.Type.KEYSYM.getOrCreate(code).getDisplayName().getString();
     }
 
     @Override
@@ -134,8 +129,8 @@ public class ConfigScreen extends Screen {
             Setting<?> setting = moduleSetting(this.capturingSetting);
             this.capturingSetting = null;
             if (setting instanceof Setting.Int key) {
-                // ESC (256) 清除绑定 (设为无), 其余按键记录键值
-                key.set(event.key() == 256 ? 0 : Math.max(1, Math.min(512, event.key())));
+                // ESC 清除绑定 (设为无), 其余按键记录键值
+                key.set(event.key() == InputConstants.KEY_ESCAPE ? 0 : Math.max(1, Math.min(512, event.key())));
             }
             refreshSettingWidgets();
             return true;
@@ -164,6 +159,6 @@ public class ConfigScreen extends Screen {
     @Override
     public void onClose() {
         AutoCarpet.get().config.save();
-        this.minecraft.gui.setScreen(this.parent);
+        GameScreens.set(this.minecraft, this.parent);
     }
 }
